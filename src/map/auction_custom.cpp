@@ -197,13 +197,29 @@ void put_le32(uint8* dst, uint32 value) { memcpy(dst, &value, sizeof(value)); }
 void put_le64(uint8* dst, uint64 value) { memcpy(dst, &value, sizeof(value)); }
 void put_le16(uint8* dst, uint16 value) { memcpy(dst, &value, sizeof(value)); }
 
+// OPEN_ACK (clif_auction_send_open_ack) writes only the enabled duration
+// slots into the FIRST N entries of durations[5] and zeroes the tail. The
+// client's dropdown keeps the index into THAT compacted array and sends it
+// back as duration_idx, so the map side must read the same compacted table.
+// Reading battle_config.auction_duration1..5 by raw slot used to disagree:
+// [12,0,48,0,72] arrives as [12,48,72,0,0], so picking "72h" escrowed a
+// 48h listing (audit P3). Keep this filter identical to the clif one.
+// Values above 255 cannot travel in the u8 wire field and are dropped
+// instead of being truncated (336 used to become 80).
 const int32* duration_slots() {
 	static int32 slots[AUCTION_MAX_DURATION_SLOTS] = {};
-	slots[0] = battle_config.auction_duration1;
-	slots[1] = battle_config.auction_duration2;
-	slots[2] = battle_config.auction_duration3;
-	slots[3] = battle_config.auction_duration4;
-	slots[4] = battle_config.auction_duration5;
+	const int32 configured[AUCTION_MAX_DURATION_SLOTS] = {
+		battle_config.auction_duration1, battle_config.auction_duration2,
+		battle_config.auction_duration3, battle_config.auction_duration4,
+		battle_config.auction_duration5,
+	};
+	uint8 n = 0;
+	for (int32 hours : configured) {
+		if (hours > 0 && hours <= 255 && n < AUCTION_MAX_DURATION_SLOTS)
+			slots[n++] = hours;
+	}
+	for (uint8 i = n; i < AUCTION_MAX_DURATION_SLOTS; ++i)
+		slots[i] = 0;
 	return slots;
 }
 
@@ -238,7 +254,9 @@ uint8 validate_listing_row(map_session_data& sd, const RegisterRow& row, uint8 d
 		if (overflow || floor64 < 0 || row.buy_now < static_cast<uint32>(floor64 / 100))
 			return AUCTION_REASON_INVALID_PRICE;
 	}
-	if (duration_idx >= AUCTION_MAX_DURATION_SLOTS || duration_slots()[duration_idx] <= 0)
+	// Keep the original slot index and reject disabled / u8-overflowing
+	// durations instead of truncating them in the inter request.
+	if (duration_hours(duration_idx) == 0)
 		return AUCTION_REASON_INVALID_PRICE;
 	return AUCTION_REASON_OK;
 }
@@ -372,6 +390,14 @@ TIMER_FUNC(settle_timer){
 }
 } // namespace
 
+// Public read of the compacted slot table; 0 means "slot disabled".
+int32 duration_hours(uint8 slot) {
+	if (slot >= AUCTION_MAX_DURATION_SLOTS)
+		return 0;
+	const int32 hours = duration_slots()[slot];
+	return (hours > 0 && hours <= 255) ? hours : 0;
+}
+
 bool request_search(map_session_data& sd, const PACKET_CZ_AUCTION_SEARCH& pkt) {
 	{
 		RateState& rate = rate_state[sd.status.char_id];
@@ -453,12 +479,8 @@ bool request_register(map_session_data& sd, uint16 index, uint16 amount, uint32 
 			return false;
 		}
 	}
-	const int32 durations[AUCTION_MAX_DURATION_SLOTS] = {
-		battle_config.auction_duration1, battle_config.auction_duration2,
-		battle_config.auction_duration3, battle_config.auction_duration4,
-		battle_config.auction_duration5,
-	};
-	if (duration_idx >= AUCTION_MAX_DURATION_SLOTS || durations[duration_idx] <= 0) {
+	const int32 duration_h = duration_hours(duration_idx);
+	if (duration_h == 0) {
 		send_result(sd, AUCTION_OP_REGISTER, AUCTION_RESULT_FAIL, AUCTION_REASON_INVALID_PRICE, 0, 0);
 		return false;
 	}
@@ -469,7 +491,7 @@ bool request_register(map_session_data& sd, uint16 index, uint16 amount, uint32 
 	// removed after the ESCROW_ACK arrives. The per-account listing cap is
 	// enforced inside the char transaction so it stays atomic.
 	const uint64 txid = txid_next();
-	if (!intif_auction_escrow(sd, txid, price, buy_now, currency, static_cast<uint8>(durations[duration_idx]), fee_permille, deposit_permille, *it, itemdb_type(it->nameid), static_cast<uint8>(battle_config.auction_max_listings))) {
+	if (!intif_auction_escrow(sd, txid, price, buy_now, currency, static_cast<uint8>(duration_h), fee_permille, deposit_permille, *it, itemdb_type(it->nameid), static_cast<uint8>(battle_config.auction_max_listings))) {
 		send_result(sd, AUCTION_OP_REGISTER, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, 0, 0);
 		return false;
 	}
@@ -540,7 +562,7 @@ bool request_register_batch(map_session_data& sd, const std::vector<RegisterRow>
 	}
 	const bool sent = intif_auction_escrow_batch(
 		sd.status.char_id, batch_id, currency,
-		static_cast<uint8>(duration_slots()[duration_idx]), fee_permille, deposit_permille,
+		static_cast<uint8>(duration_hours(duration_idx)), fee_permille, deposit_permille,
 		static_cast<uint8>(battle_config.auction_max_listings), count, payload.data());
 	if (!sent) {
 		for (const BatchSlot& slot : pending.rows)
@@ -674,6 +696,8 @@ void on_escrow_ack(int32 fd) {
 	// must ABORT the escrow: committing with the stack still in the bag is
 	// exactly the duplication window (audit P2-6), while the reconcile-safe
 	// delete keeps the item with the player.
+	// Exact pre-delete stack, so a COMMIT that cannot be sent can be undone.
+	const struct item before_delete = sd->inventory.u.items_inventory[pending.index];
 	if (pc_delitem(sd, pending.index, pending.amount, 0, 1, LOG_TYPE_TRADE) != 0) {
 		ShowError("auction: pc_delitem failed, aborting escrow char_id=%u index=%u amount=%u auction_id=%u\n",
 			sd->status.char_id, pending.index, pending.amount, auction_id);
@@ -685,10 +709,22 @@ void on_escrow_ack(int32 fd) {
 	pending_commit[txid] = TrackedCommit{ auction_id, static_cast<int32>(gettick()) };
 	if (!intif_auction_commit(txid, auction_id)) {
 		pending_commit.erase(txid);
-		// Inter link down: the removal is already persisted; the row stays
-		// ESCROWING and the reconcile deletes it, restoring the item on the
-		// next login. Tell the player the board is unavailable right now.
-		send_result(*sd, AUCTION_OP_REGISTER, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, 0, 0);
+		// Inter link down: COMMIT will never reach char, so the row stays
+		// ESCROWING and the reconcile deletes it WITHOUT returning the stack
+		// we just removed. Undo the deletion in memory and re-save so the
+		// player keeps the item in this session too; withdraw the row on a
+		// best-effort basis (reconcile is the durable backstop).
+		ShowError("auction: commit request NOT sent (char link down), rolling back char_id=%u index=%u amount=%u auction_id=%u\n",
+			sd->status.char_id, pending.index, pending.amount, auction_id);
+		struct item restore = before_delete;
+		restore.amount = static_cast<decltype(restore.amount)>(pending.amount);
+		restore.equip = 0;
+		if (pc_additem(sd, &restore, pending.amount, LOG_TYPE_TRADE) != ADDITEM_SUCCESS)
+			ShowError("auction: single-item roll back FAILED char_id=%u index=%u amount=%u nameid=%u\n",
+				sd->status.char_id, pending.index, pending.amount, restore.nameid);
+		chrif_save(sd, CSAVE_INVENTORY);
+		intif_auction_op(nullptr, AUC_OP_ESCROW_ABORT, 0, 0, auction_id, 0);
+		send_result(*sd, AUCTION_OP_REGISTER, AUCTION_RESULT_FAIL, AUCTION_REASON_INTER_UNAVAILABLE, 0, 0);
 		return;
 	}
 	send_result(*sd, AUCTION_OP_REGISTER, AUCTION_RESULT_OK, AUCTION_REASON_OK, auction_id, 0);
@@ -800,9 +836,27 @@ void on_escrow_batch_ack(int32 fd) {
 	// A failed deletion must NEVER reach the COMMIT: char would flip that
 	// ESCROWING row to ACTIVE while its stack is still in the bag, which is a
 	// straight item-duplication window (audit P2-6). The batch contract is
-	// all-or-nothing and the client receipt says "整批已回滚，背包物品未变动",
-	// so roll back every stack already removed, abort ALL N rows, and never
-	// save or commit.
+	// all-or-nothing and the client receipt says "整批已回滚，背包物品未变动".
+	// The same rollback is reused when COMMIT itself cannot be sent: the
+	// reconcile would otherwise delete the ESCROWING rows without returning
+	// the stacks that already left the bag.
+	auto rollback_batch = [&](const std::vector<BatchDeletion>& done) {
+		// pc_additem restores the amount, weight and the client's inventory
+		// view; stackables merge straight back into the slot pc_delitem reduced.
+		for (auto it = done.rbegin(); it != done.rend(); ++it) {
+			struct item restore = it->before;
+			restore.amount = static_cast<decltype(restore.amount)>(it->amount);
+			restore.equip = 0; // a rolled-back stack must not re-equip itself
+			if (pc_additem(sd, &restore, it->amount, LOG_TYPE_TRADE) != ADDITEM_SUCCESS)
+				ShowError("auction batch: roll back FAILED char_id=%u row=%u index=%d amount=%d nameid=%u\n",
+					sd->status.char_id, it->row, it->index, it->amount, restore.nameid);
+		}
+		for (uint8 i = 0; i < rows; ++i) {
+			if (auction_ids[i] != 0)
+				intif_auction_op(nullptr, AUC_OP_ESCROW_ABORT, 0, 0, auction_ids[i], 0);
+		}
+		clear_batch_owner(pending);
+	};
 	std::vector<BatchDeletion> removed;
 	removed.reserve(rows);
 	bool deletion_failed = false;
@@ -819,30 +873,21 @@ void on_escrow_batch_ack(int32 fd) {
 		removed.push_back(deletion);
 	}
 	if (deletion_failed) {
-		// pc_additem restores the amount, weight and the client's inventory
-		// view; stackables merge straight back into the slot pc_delitem reduced.
-		for (auto it = removed.rbegin(); it != removed.rend(); ++it) {
-			struct item restore = it->before;
-			restore.amount = static_cast<decltype(restore.amount)>(it->amount);
-			restore.equip = 0; // a rolled-back stack must not re-equip itself
-			if (pc_additem(sd, &restore, it->amount, LOG_TYPE_TRADE) != ADDITEM_SUCCESS)
-				ShowError("auction batch: roll back FAILED char_id=%u row=%u index=%d amount=%d nameid=%u\n",
-					sd->status.char_id, it->row, it->index, it->amount, restore.nameid);
-		}
-		for (uint8 i = 0; i < rows; ++i) {
-			if (auction_ids[i] != 0)
-				intif_auction_op(nullptr, AUC_OP_ESCROW_ABORT, 0, 0, auction_ids[i], 0);
-		}
-		clear_batch_owner(pending);
+		rollback_batch(removed);
 		clif_auction_send_register_batch_result(*sd, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, failed_row, nullptr, nullptr, nullptr, rows);
 		return;
 	}
 	chrif_save(sd, CSAVE_INVENTORY);
 	if (!intif_auction_commit_batch(batch_id, rows, commit.data())) {
-		clear_batch_owner(pending);
-		// Rows stay ESCROWING; the reconcile deletes them and the inventory
-		// reload restores the items (identical window to the single-item path).
-		clif_auction_send_register_batch_result(*sd, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, 0xFF, nullptr, nullptr, nullptr, rows);
+		ShowError("auction batch: COMMIT request NOT sent (char link down), rolling back batch_id=%llu char_id=%u rows=%u\n",
+			static_cast<unsigned long long>(batch_id), sd->status.char_id, rows);
+		// Do NOT leave the deletions in place: char will never ACTIVATE these
+		// rows, and the reconcile deletes ESCROWING rows without mailing their
+		// items back. Undo the whole batch, re-save to keep the DB in sync,
+		// and withdraw the rows best-effort (reconcile is the backstop).
+		rollback_batch(deletions);
+		chrif_save(sd, CSAVE_INVENTORY);
+		clif_auction_send_register_batch_result(*sd, AUCTION_RESULT_FAIL, AUCTION_REASON_INTER_UNAVAILABLE, 0xFF, nullptr, nullptr, nullptr, rows);
 		return;
 	}
 	// batch_txid_owner stays alive until COMMIT_BATCH_ACK, so the char-side

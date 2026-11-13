@@ -25,6 +25,12 @@ struct RegisterRow {
 	uint32 buy_now;
 };
 
+// Enabled duration slot in hours, or 0 when disabled. OPEN_ACK publishes
+// the enabled slots compacted into the head of durations[5]; REGISTER must
+// read that SAME compacted table so the client's duration_idx resolves to
+// the hours it displayed.
+int32 duration_hours(uint8 slot);
+
 // Business requests, called from the clif handlers after the capability and
 // permission gates. All of them forward to the char server.
 bool request_search(map_session_data& sd, const PACKET_CZ_AUCTION_SEARCH& pkt);
