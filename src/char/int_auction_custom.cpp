@@ -352,10 +352,15 @@ bool mail_item(uint32 dest_char_id, const char* dest_name, const struct item& it
 
 uint64 fee_of(uint32 price, uint16 permille) {
 	// price <= 2^31-1 and permille <= 500 always fit int64; the overflow
-	// branch is unreachable but guarded anyway (A13 fee math rule).
+	// branch is unreachable, but an out-of-range config must never silently
+	// charge the seller 100% of the sale (the old `return price` fallback).
+	// Report it and charge nothing: a missing fee is recoverable, swallowing
+	// the whole payout is not (audit P2-4).
 	int64 result = 0;
-	if (rathena::util::safe_multiplication(static_cast<int64>(price), static_cast<int64>(permille), result) || result < 0)
-		return price;
+	if (rathena::util::safe_multiplication(static_cast<int64>(price), static_cast<int64>(permille), result) || result < 0) {
+		ShowError("auction: fee_of overflow price=%u permille=%u, charging no fee\n", price, permille);
+		return 0;
+	}
 	return static_cast<uint64>(result) / 1000;
 }
 
@@ -1132,7 +1137,12 @@ bool settle_one(uint32 auction_id) {
 		Sql_Query(sql_handle, "ROLLBACK");
 		return false;
 	}
-	if (SQL_ERROR == Sql_Query(sql_handle, "UPDATE `auction_custom` SET `status`='2', `buyer_char_id`='%u', `buyer_name`='%s' WHERE `auction_id`='%u' AND `status`='1' AND `expire_time`<=UNIX_TIMESTAMP()", row.top_bidder_char_id, row.top_bidder_name, auction_id)) {
+	// The bid path stores an already-escaped name, but the value read back
+	// from the DB must go through Sql_EscapeString again before it is
+	// interpolated into printf-style SQL (audit P3-2).
+	char escaped_bidder[NAME_LENGTH * 2 + 1];
+	Sql_EscapeString(sql_handle, escaped_bidder, row.top_bidder_name);
+	if (SQL_ERROR == Sql_Query(sql_handle, "UPDATE `auction_custom` SET `status`='2', `buyer_char_id`='%u', `buyer_name`='%s' WHERE `auction_id`='%u' AND `status`='1' AND `expire_time`<=UNIX_TIMESTAMP()", row.top_bidder_char_id, escaped_bidder, auction_id)) {
 		Sql_Query(sql_handle, "ROLLBACK");
 		return false;
 	}

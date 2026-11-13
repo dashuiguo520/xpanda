@@ -99,6 +99,7 @@ struct PendingEscrow {
 	uint16 index;
 	uint16 amount;
 	uint32 nameid;
+	int32 tick; // ESCROW_ACK never came: retire so reconcile can reclaim the row
 };
 
 // v2 atomic batch: one client packet -> one char-side transaction. `rows`
@@ -114,6 +115,7 @@ struct PendingBatch {
 	uint32 char_id;
 	uint64 batch_id;
 	std::vector<BatchSlot> rows;
+	int32 tick; // ESCROW_BATCH_ACK never came: retire so reconcile can reclaim the rows
 };
 
 // One in-flight wallet offer per char (bid or buy-now confirm); holds the
@@ -295,6 +297,32 @@ void credit_price(map_session_data& sd, uint8 currency, uint32 price) {
 // can never lock a character out of the auction forever.
 TIMER_FUNC(settle_timer){
 	const int32 now = gettick();
+	// A lost ESCROW_ACK / ESCROW_BATCH_ACK used to leave these two maps
+	// forever: the rows stay ESCROWING char-side and the txid probe keeps
+	// answering "alive", pinning a listing slot (audit P2-5). No inventory
+	// item has been removed at that point, so retiring the in-flight state
+	// lets the reconcile pass delete the rows safely; a late ack then finds
+	// no pending entry and aborts the rows itself.
+	for (auto it = pending_escrow.begin(); it != pending_escrow.end();) {
+		if (DIFF_TICK(now, it->second.tick) >= AUCTION_OFFER_STALE_MS) {
+			ShowError("auction: escrow ack timed out, txid=%llu char_id=%u (row left to reconcile)\n",
+				static_cast<unsigned long long>(it->first), it->second.char_id);
+			it = pending_escrow.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = pending_batch.begin(); it != pending_batch.end();) {
+		if (DIFF_TICK(now, it->second.tick) >= AUCTION_OFFER_STALE_MS) {
+			ShowError("auction: batch escrow ack timed out, batch_id=%llu char_id=%u rows=%u (rows left to reconcile)\n",
+				static_cast<unsigned long long>(it->first), it->second.char_id,
+				static_cast<unsigned>(it->second.rows.size()));
+			clear_batch_owner(it->second);
+			it = pending_batch.erase(it);
+		} else {
+			++it;
+		}
+	}
 	for (auto it = pending_offer.begin(); it != pending_offer.end();) {
 		if (DIFF_TICK(now, it->second.tick) < AUCTION_OFFER_STALE_MS) {
 			++it;
@@ -450,6 +478,7 @@ bool request_register(map_session_data& sd, uint16 index, uint16 amount, uint32 
 	pending.index = index;
 	pending.amount = amount;
 	pending.nameid = it->nameid;
+	pending.tick = gettick();
 	pending_escrow[txid] = pending;
 	return true;
 }
@@ -491,6 +520,7 @@ bool request_register_batch(map_session_data& sd, const std::vector<RegisterRow>
 	PendingBatch pending{};
 	pending.char_id = sd.status.char_id;
 	pending.batch_id = batch_id;
+	pending.tick = gettick();
 	pending.rows.reserve(count);
 	for (uint8 i = 0; i < count; ++i) {
 		const RegisterRow& row = rows[i];
@@ -722,12 +752,24 @@ void on_escrow_batch_ack(int32 fd) {
 			return;
 		}
 		const struct item* inv = &sd->inventory.u.items_inventory[slot.index];
-		if (inv->nameid != slot.nameid || inv->amount < slot.amount) {
+		// `pc_delitem` also refuses a slot whose itemdb cache is missing;
+		// checking it here makes every one of its failure conditions known
+		// BEFORE the first stack is removed (audit P2-6).
+		if (inv->nameid != slot.nameid || inv->amount < slot.amount
+			|| sd->inventory_data[slot.index] == nullptr) {
 			clear_batch_owner(pending);
 			abort_batch_rows(fd, count, 16);
 			clif_auction_send_register_batch_result(*sd, AUCTION_RESULT_FAIL, AUCTION_REASON_ITEM_NOT_FOUND, i, nullptr, nullptr, nullptr, rows);
 			return;
 		}
+	}
+	if (count != rows) {
+		ShowError("auction batch ack: count mismatch ack=%u staged=%u batch_id=%llu\n",
+			count, rows, static_cast<unsigned long long>(batch_id));
+		clear_batch_owner(pending);
+		abort_batch_rows(fd, count, 16);
+		clif_auction_send_register_batch_result(*sd, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, 0xFF, nullptr, nullptr, nullptr, rows);
+		return;
 	}
 	std::vector<uint8> commit(static_cast<size_t>(rows) * 12, 0);
 	uint8 row_results[AUCTION_MAX_BATCH_ITEMS] = {};
@@ -735,7 +777,9 @@ void on_escrow_batch_ack(int32 fd) {
 	uint32 auction_ids[AUCTION_MAX_BATCH_ITEMS] = {};
 	// Build the commit list first: its pairing (txid, auction_id) follows the
 	// char server's row order, which the deletion order must not disturb.
-	struct BatchDeletion { int32 index; int32 amount; };
+	// `before` is the exact pre-delete stack, needed to roll the whole batch
+	// back if any deletion fails (audit P2-6).
+	struct BatchDeletion { uint8 row; int32 index; int32 amount; struct item before; };
 	std::vector<BatchDeletion> deletions;
 	deletions.reserve(rows);
 	for (uint8 i = 0; i < rows; ++i) {
@@ -745,24 +789,53 @@ void on_escrow_batch_ack(int32 fd) {
 		put_le32(commit.data() + static_cast<size_t>(i) * 12 + 8, auction_ids[i]);
 		row_results[i] = AUCTION_RESULT_OK;
 		row_reasons[i] = AUCTION_REASON_OK;
-		deletions.push_back({ static_cast<int32>(slot.index), static_cast<int32>(slot.amount) });
+		deletions.push_back({ i, static_cast<int32>(slot.index), static_cast<int32>(slot.amount),
+			sd->inventory.u.items_inventory[slot.index] });
 	}
-	// Delete high slots first. `pc_delitem` compacts the inventory when a stack
-	// is emptied, so deleting in row order shifts every later row up by one and
-	// the batch then removes the wrong items (or nothing at all). Descending
-	// indices keep every remaining target slot valid.
+	// Delete high slots first. `pc_delitem` does not compact the inventory in
+	// this tree, but descending indices also stay correct on builds that do
+	// shift slots when a stack is emptied.
 	std::sort(deletions.begin(), deletions.end(),
 		[](const BatchDeletion& a, const BatchDeletion& b) { return a.index > b.index; });
+	// A failed deletion must NEVER reach the COMMIT: char would flip that
+	// ESCROWING row to ACTIVE while its stack is still in the bag, which is a
+	// straight item-duplication window (audit P2-6). The batch contract is
+	// all-or-nothing and the client receipt says "整批已回滚，背包物品未变动",
+	// so roll back every stack already removed, abort ALL N rows, and never
+	// save or commit.
+	std::vector<BatchDeletion> removed;
+	removed.reserve(rows);
+	bool deletion_failed = false;
+	uint8 failed_row = 0xFF;
 	for (const BatchDeletion& deletion : deletions) {
-		// 0 = success, 1 = failure (pc.hpp). Negating the result reported every
-		// successful batch deletion as `pc_delitem failed` in the log.
+		// 0 = success, 1 = failure (pc.hpp).
 		if (pc_delitem(sd, deletion.index, deletion.amount, 0, 1, LOG_TYPE_TRADE) != 0) {
-			// The escrow rows are already committed on the char server, so the
-			// missing stack is reported and left to the reconcile pass instead
-			// of being "restored" client-side twice.
-			ShowError("auction batch: pc_delitem failed char_id=%u index=%d amount=%d\n",
-				sd->status.char_id, deletion.index, deletion.amount);
+			deletion_failed = true;
+			failed_row = deletion.row;
+			ShowError("auction batch: pc_delitem failed, rolling back batch_id=%llu char_id=%u row=%u index=%d amount=%d\n",
+				static_cast<unsigned long long>(batch_id), sd->status.char_id, deletion.row, deletion.index, deletion.amount);
+			break;
 		}
+		removed.push_back(deletion);
+	}
+	if (deletion_failed) {
+		// pc_additem restores the amount, weight and the client's inventory
+		// view; stackables merge straight back into the slot pc_delitem reduced.
+		for (auto it = removed.rbegin(); it != removed.rend(); ++it) {
+			struct item restore = it->before;
+			restore.amount = static_cast<decltype(restore.amount)>(it->amount);
+			restore.equip = 0; // a rolled-back stack must not re-equip itself
+			if (pc_additem(sd, &restore, it->amount, LOG_TYPE_TRADE) != ADDITEM_SUCCESS)
+				ShowError("auction batch: roll back FAILED char_id=%u row=%u index=%d amount=%d nameid=%u\n",
+					sd->status.char_id, it->row, it->index, it->amount, restore.nameid);
+		}
+		for (uint8 i = 0; i < rows; ++i) {
+			if (auction_ids[i] != 0)
+				intif_auction_op(nullptr, AUC_OP_ESCROW_ABORT, 0, 0, auction_ids[i], 0);
+		}
+		clear_batch_owner(pending);
+		clif_auction_send_register_batch_result(*sd, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, failed_row, nullptr, nullptr, nullptr, rows);
+		return;
 	}
 	chrif_save(sd, CSAVE_INVENTORY);
 	if (!intif_auction_commit_batch(batch_id, rows, commit.data())) {
