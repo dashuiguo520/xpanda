@@ -1795,6 +1795,7 @@ TIMER_FUNC(payout_reap_timer){
 		}
 		Sql_FreeResult(sql_handle);
 	}
+	return 0;
 }
 
 TIMER_FUNC(reconcile_timer_entry){

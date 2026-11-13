@@ -506,7 +506,7 @@ bool request_register_batch(map_session_data& sd, const std::vector<RegisterRow>
 		memcpy(p + 18, &blob, AUCTION_ITEM_BLOB_SIZE);
 		p[95] = static_cast<uint8>(itemdb_type(original.nameid));
 		pending.rows.push_back({ row.index, row.amount, original.nameid, txid });
-		batch_txid_owner[txid] = TrackedBatchRow{ batch_id, gettick() };
+		batch_txid_owner[txid] = TrackedBatchRow{ batch_id, static_cast<int32>(gettick()) };
 	}
 	const bool sent = intif_auction_escrow_batch(
 		sd.status.char_id, batch_id, currency,
@@ -588,7 +588,7 @@ bool request_buy_now(map_session_data& sd, uint32 auction_id, uint16 amount) {
 	// atomic commit happen in on_op_ack / the confirm op. The quantity travels
 	// to the char server, which owns the prorated price.
 	const uint16 units = amount == 0 ? 1 : amount;
-	pending_buy_units[sd.status.char_id] = PendingBuyQuote{ units, gettick() };
+	pending_buy_units[sd.status.char_id] = PendingBuyQuote{ units, static_cast<int32>(gettick()) };
 	if (!intif_auction_op(&sd, AUC_OP_BUY_NOW, sd.status.char_id, auction_id, 0, 0, units)) {
 		pending_buy_units.erase(sd.status.char_id);
 		return false;
@@ -652,7 +652,7 @@ void on_escrow_ack(int32 fd) {
 		return;
 	}
 	chrif_save(sd, CSAVE_INVENTORY);
-	pending_commit[txid] = TrackedCommit{ auction_id, gettick() };
+	pending_commit[txid] = TrackedCommit{ auction_id, static_cast<int32>(gettick()) };
 	if (!intif_auction_commit(txid, auction_id)) {
 		pending_commit.erase(txid);
 		// Inter link down: the removal is already persisted; the row stays
