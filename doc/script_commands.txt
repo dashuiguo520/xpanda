@@ -3810,6 +3810,30 @@ This command does not count skills which are set as flag 4 (permament granted) (
 
 ---------------------------------------
 
+*getjobskilltree(<job id>);
+
+This command lists the complete skill tree configured for a job class in
+skill_tree.yml. <job id> is a JOB_* class constant (e.g. JOB_KNIGHT, JOB_SAGE),
+not a character id and not a map id. Inherited skills are already merged in at
+load time, so the result is the effective tree the server actually uses for
+that job. The arrays are written to the invoking character:
+
+@jobskilltree_skill[]  - skill ids.
+@jobskilltree_lv[]     - maximum level obtainable for that skill in this job.
+@jobskilltree_baselv[] - base level required to learn the skill.
+@jobskilltree_joblv[]  - job level required to learn the skill.
+@jobskilltree_count    - number of entries in the arrays above.
+
+Entries are ordered by skill id. If the job has no skill tree configured,
+@jobskilltree_count is set to 0.
+
+Example:
+.@n = getjobskilltree(JOB_KNIGHT);
+for (.@i = 0; .@i < @jobskilltree_count; .@i++)
+    mes "Skill "+@jobskilltree_skill[.@i]+" (max "+@jobskilltree_lv[.@i]+")";
+
+---------------------------------------
+
 *getrandmobid(<type>{,<flag>{,<level>}})
 
 This command returns a random monster ID from the random monster group.

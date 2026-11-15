@@ -9,6 +9,7 @@
 
 #include "script.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <csetjmp>
@@ -15270,6 +15271,63 @@ BUILDIN_FUNC(getskilllist)
 }
 
 /**
+ * getjobskilltree(<job_id>);
+ * Lists the full skill tree configured for a job class (JOB_* constant).
+ * Inherited skills are merged at load time, so this is the effective tree.
+ * Output arrays (written to the invoking character):
+ *   @jobskilltree_skill[]    - skill ids
+ *   @jobskilltree_lv[]       - max level obtainable in this job's tree
+ *   @jobskilltree_baselv[]   - required base level
+ *   @jobskilltree_joblv[]    - required job level
+ *   @jobskilltree_count      - number of entries
+ **/
+BUILDIN_FUNC(getjobskilltree)
+{
+	TBL_PC* sd;
+	int32 job_id;
+	uint32 j = 0;
+	std::vector<std::shared_ptr<s_skill_tree_entry>> entries;
+
+	if (!script_rid2sd(sd))
+		return SCRIPT_CMD_FAILURE;
+
+	if (!script_hasdata(st, 2)) {
+		ShowError("buildin_getjobskilltree: missing <job_id> argument.\n");
+		return SCRIPT_CMD_FAILURE;
+	}
+
+	job_id = script_getnum(st, 2);
+	if (!pcdb_checkid(job_id)) {
+		ShowError("buildin_getjobskilltree: invalid job id %d.\n", job_id);
+		return SCRIPT_CMD_FAILURE;
+	}
+
+	std::shared_ptr<s_skill_tree> tree = skill_tree_db.find(job_id);
+	if (tree != nullptr) {
+		for (const auto& it : tree->skills) {
+			if (it.second != nullptr)
+				entries.push_back(it.second);
+		}
+	}
+
+	// Deterministic order for scripts (the db uses an unordered_map).
+	std::sort(entries.begin(), entries.end(),
+		[](const std::shared_ptr<s_skill_tree_entry>& a, const std::shared_ptr<s_skill_tree_entry>& b) {
+			return a->skill_id < b->skill_id;
+		});
+
+	for (const auto& entry : entries) {
+		pc_setreg(sd, reference_uid(add_str("@jobskilltree_skill"), j), entry->skill_id);
+		pc_setreg(sd, reference_uid(add_str("@jobskilltree_lv"), j), entry->max_lv);
+		pc_setreg(sd, reference_uid(add_str("@jobskilltree_baselv"), j), static_cast<int64>(entry->baselv));
+		pc_setreg(sd, reference_uid(add_str("@jobskilltree_joblv"), j), static_cast<int64>(entry->joblv));
+		++j;
+	}
+	pc_setreg(sd, add_str("@jobskilltree_count"), j);
+	return SCRIPT_CMD_SUCCESS;
+}
+
+/**
  * clearitem ({<char_id>});
  **/
 BUILDIN_FUNC(clearitem)
@@ -28507,6 +28565,7 @@ struct script_function buildin_func[] = {
 	BUILDIN_DEF(getinventorylist,"??"),
 	// ===== rAthena 移植 Pandas getinventorylist 扩展：结束 =====
 	BUILDIN_DEF(getskilllist,"?"),
+	BUILDIN_DEF(getjobskilltree,"i"),
 	BUILDIN_DEF(clearitem,"?"),
 	BUILDIN_DEF(classchange,"i??"),
 	BUILDIN_DEF(misceffect,"i"),
