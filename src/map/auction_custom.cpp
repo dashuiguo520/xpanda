@@ -86,6 +86,12 @@ enum e_auction_inter_op : uint8 {
 	AUC_OP_DETAIL = 4,
 	AUC_OP_ESCROW_ABORT = 5,
 	AUC_OP_BUY_NOW_CONFIRM = 6, // commit phase after the wallet deduction
+	// The wallet left on this map but the session vanished before the verdict:
+	// the map cannot re-credit a character that is no longer here, so the char
+	// server hands it back (zeny by RODEX mail, cash through the payout
+	// journal). Without it a rejected bid/buy-now by a logging-out player kept
+	// the money with no record anywhere.
+	AUC_OP_REFUND = 7,
 };
 
 enum e_auction_scope : uint8 {
@@ -121,6 +127,7 @@ struct PendingBatch {
 // One in-flight wallet offer per char (bid or buy-now confirm); holds the
 // currency+amount to re-credit exactly what left on a FAIL ack.
 struct PendingOffer {
+	uint32 auction_id; // which lot the money went to (refund / journal key)
 	uint32 price;
 	uint8 currency;
 	uint8 operation;
@@ -158,6 +165,11 @@ struct RateState {
 	int32 search_tick;
 	int32 register_tick;
 	int32 bid_tick;
+	// Read-only requests (detail / my pages) keep their own window: sharing
+	// `search_tick` would make a right-click right after a page load answer
+	// RATE_LIMITED. They still need a gate — each one costs a char-side SQL
+	// round trip, and nothing throttled them before (audit P2 read spam).
+	int32 read_tick;
 };
 std::unordered_map<uint32, RateState> rate_state; // keyed by char_id
 
@@ -305,10 +317,37 @@ void credit_price(map_session_data& sd, uint8 currency, uint32 price) {
 		pc_getzeny(&sd, static_cast<int32>(price), LOG_TYPE_TRADE);
 }
 
+// Hand a wallet hit back when the character is no longer on this map (logout
+// between the deduction and the verdict). The session is gone, so the map can
+// only ask the char server: zeny returns as RODEX mail, cash through the payout
+// journal (online -> the map holding the session, offline -> acc_reg_num).
+// Fire-and-forget by nature; a down link is shouted about because that money
+// then has no owner left to re-credit.
+void refund_offline(uint32 char_id, uint32 auction_id, uint32 price, uint8 currency) {
+	if (price == 0 || auction_id == 0)
+		return;
+	if (currency != AUCTION_CURRENCY_CASH && currency != AUCTION_CURRENCY_ZENY)
+		return;
+	if (intif_auction_op(nullptr, AUC_OP_REFUND, char_id, auction_id, price, currency, 0)) {
+		ShowInfo("auction refund handed to char: char_id=%u auction_id=%u price=%u currency=%u\n",
+			char_id, auction_id, price, currency);
+		return;
+	}
+	ShowError("auction refund LOST (char link down): char_id=%u auction_id=%u price=%u currency=%u\n",
+		char_id, auction_id, price, currency);
+}
+
 // Ack answers are sub-second in practice; anything still pending after a
 // minute means the inter packet or the link was lost, and the session stays
 // locked out of bids/buys until it is cleared (audit P2-5).
 #define AUCTION_OFFER_STALE_MS (60 * 1000)
+// Read-only requests (detail / my pages) cost one char-side SQL round trip
+// each and were previously unthrottled, so one client could loop them at line
+// rate. Deliberately a small constant, NOT auction_search_interval: an
+// operator raising that knob to tens of seconds must not make the detail page
+// or a tab switch answer RATE_LIMITED. 250 ms only stops a flood — a human
+// right-click / tab switch never notices it.
+#define AUCTION_READ_INTERVAL_MS 250
 
 // Map-side settle tick: asks the char server to run the atomic due-settlement
 // transaction (ADR A4), and reaps stale wallet offers so a dropped inter ack
@@ -357,8 +396,9 @@ TIMER_FUNC(settle_timer){
 			send_result(*sd, offer.operation == AUCTION_OP_BUY_NOW ? AUCTION_OP_BUY_NOW : AUCTION_OP_BID,
 				AUCTION_RESULT_FAIL, AUCTION_REASON_INTER_UNAVAILABLE, 0, 0);
 		} else {
-			ShowError("auction: stale offer dropped without refund (session gone), char_id=%u price=%u currency=%u\n",
-				char_id, offer.price, offer.currency);
+			ShowError("auction: stale offer, session gone, asking char to refund char_id=%u auction_id=%u price=%u currency=%u\n",
+				char_id, offer.auction_id, offer.price, offer.currency);
+			refund_offline(char_id, offer.auction_id, offer.price, offer.currency);
 		}
 	}
 	for (auto it = pending_buy_units.begin(); it != pending_buy_units.end();) {
@@ -382,6 +422,19 @@ TIMER_FUNC(settle_timer){
 	for (auto it = batch_txid_owner.begin(); it != batch_txid_owner.end();) {
 		if (DIFF_TICK(now, it->second.tick) >= AUCTION_OFFER_STALE_MS)
 			it = batch_txid_owner.erase(it);
+		else
+			++it;
+	}
+	// rate_state has no logout hook (it is keyed by char_id and written from
+	// the clif handlers), so a long uptime used to accumulate one entry per
+	// character ever seen. Drop entries whose windows expired long ago and
+	// whose player is gone; live sessions keep theirs.
+	for (auto it = rate_state.begin(); it != rate_state.end();) {
+		const RateState& rate = it->second;
+		const int32 newest = std::max(std::max(rate.search_tick, rate.register_tick),
+			std::max(rate.bid_tick, rate.read_tick));
+		if (DIFF_TICK(now, newest) > 10 * 60 * 1000 && map_charid2sd(it->first) == nullptr)
+			it = rate_state.erase(it);
 		else
 			++it;
 	}
@@ -410,14 +463,35 @@ bool request_search(map_session_data& sd, const PACKET_CZ_AUCTION_SEARCH& pkt) {
 }
 
 bool request_detail(map_session_data& sd, uint32 auction_id) {
+	{
+		RateState& rate = rate_state[sd.status.char_id];
+		if (!rate_gate(rate.read_tick, AUCTION_READ_INTERVAL_MS)) {
+			send_result(sd, AUCTION_OP_DETAIL, AUCTION_RESULT_FAIL, AUCTION_REASON_RATE_LIMITED, auction_id, 0);
+			return false;
+		}
+	}
 	return intif_auction_op(&sd, AUC_OP_DETAIL, sd.status.char_id, auction_id, 0, 0);
 }
 
 bool request_my_listings(map_session_data& sd, uint16 page) {
+	{
+		RateState& rate = rate_state[sd.status.char_id];
+		if (!rate_gate(rate.read_tick, AUCTION_READ_INTERVAL_MS)) {
+			send_result(sd, AUCTION_OP_MY_LISTINGS, AUCTION_RESULT_FAIL, AUCTION_REASON_RATE_LIMITED, 0, 0);
+			return false;
+		}
+	}
 	return intif_auction_my_page(sd, AUC_SCOPE_MY_LISTINGS, page);
 }
 
 bool request_my_bids(map_session_data& sd, uint16 page) {
+	{
+		RateState& rate = rate_state[sd.status.char_id];
+		if (!rate_gate(rate.read_tick, AUCTION_READ_INTERVAL_MS)) {
+			send_result(sd, AUCTION_OP_MY_BIDS, AUCTION_RESULT_FAIL, AUCTION_REASON_RATE_LIMITED, 0, 0);
+			return false;
+		}
+	}
 	return intif_auction_my_page(sd, AUC_SCOPE_MY_BIDS, page);
 }
 
@@ -617,6 +691,7 @@ bool request_bid(map_session_data& sd, uint32 auction_id, uint32 price) {
 		return false;
 	}
 	PendingOffer offer{};
+	offer.auction_id = auction_id;
 	offer.price = price;
 	offer.currency = currency;
 	offer.operation = AUCTION_OP_BID;
@@ -929,8 +1004,12 @@ void on_bid_ack(int32 fd) {
 	pending_offer.erase(it);
 	map_session_data* sd = map_charid2sd(char_id);
 	if (sd == nullptr || !sd->auction_supported) {
-		return; // session gone: deduction persisted via logout save; escrow
-		        // row (accepted) or journal (rejected path) keeps the audit.
+		// Session gone. An accepted bid stands (the money was spent), but a
+		// rejected one must not keep the deduction: this map can no longer
+		// credit a character that left, so the char server refunds it.
+		if (result != AUCTION_RESULT_OK)
+			refund_offline(char_id, auction_id, offer.price, offer.currency);
+		return;
 	}
 	if (result == AUCTION_RESULT_OK) {
 		send_result(*sd, AUCTION_OP_BID, AUCTION_RESULT_OK, AUCTION_REASON_OK, auction_id, price_now);
@@ -1006,6 +1085,15 @@ void on_search_or_detail(int32 fd) {
 		return;
 	}
 	const int32 rows_len = count * row_size;
+	// The char server is the only writer of this frame, but the reply is
+	// variable-length: validate that the row block it announced actually fits
+	// in the packet before copying it, so a layout drift (or a truncated
+	// frame) can never walk past the receive buffer.
+	if (RFIFOW(fd, 2) < 18 + rows_len) {
+		ShowError("auction page: char reply %d bytes cannot hold %u rows of %u bytes (char_id=%u zc=0x%04x)\n",
+			RFIFOW(fd, 2), count, row_size, char_id, zc_id);
+		return;
+	}
 	const int32 zc_len = head_size + rows_len;
 	WFIFOHEAD(out_fd, zc_len);
 	WFIFOW(out_fd, 0) = zc_id;
@@ -1068,6 +1156,7 @@ void on_op_ack(int32 fd) {
 				return;
 			}
 			PendingOffer offer{};
+			offer.auction_id = auction_id;
 			offer.price = price_now;
 			offer.currency = currency;
 			offer.operation = AUCTION_OP_BUY_NOW;
@@ -1087,8 +1176,13 @@ void on_op_ack(int32 fd) {
 			PendingOffer offer = it->second;
 			pending_offer.erase(it);
 			map_session_data* sd = map_charid2sd(char_id);
-			if (sd == nullptr || !sd->auction_supported)
+			if (sd == nullptr || !sd->auction_supported) {
+				// Same rule as the bid path: the deduction outlived the
+				// session, so the char server gives it back.
+				if (result != AUCTION_RESULT_OK)
+					refund_offline(char_id, auction_id, offer.price, offer.currency);
 				return;
+			}
 			if (result != AUCTION_RESULT_OK) {
 				// Someone bought/expired before the confirm transaction ran.
 				credit_price(*sd, offer.currency, offer.price);

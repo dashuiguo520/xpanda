@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <common/mmo.hpp>
@@ -54,7 +55,12 @@
 namespace {
 constexpr uint32 AUCTION_PAGE_SIZE = 20;
 constexpr uint32 AUCTION_ESCROW_RECLAIM_TIMEOUT = 600;        // seconds
-constexpr uint32 AUCTION_RECONCILE_INTERVAL = 60 * 60 * 1000; // 1h
+// The pass also resolves probe timeouts (600 s) and drives the payout
+// recovery (30 s), so an hourly cadence made a stuck ESCROWING row hold a
+// listing slot for up to two hours — measured: rows from 2026-11-12 were still
+// status 0 a day later. Five minutes keeps every sub-step meaningful; the
+// scans are index-covered and only run when the tables are non-empty.
+constexpr uint32 AUCTION_RECONCILE_INTERVAL = 5 * 60 * 1000; // 5 min
 constexpr uint32 AUCTION_RECONCILE_FIRST_DELAY = 30 * 1000;   // wait for map links
 constexpr uint32 AUCTION_PAYOUT_REPLY_TIMEOUT = 10;           // seconds
 // The reap timer runs at the verdict timeout, not at the reconcile period:
@@ -70,6 +76,10 @@ enum e_auction_inter_op : uint8 {
 	AUC_OP_DETAIL = 4,
 	AUC_OP_ESCROW_ABORT = 5,
 	AUC_OP_BUY_NOW_CONFIRM = 6,  // commit phase after the wallet deduction
+	// The map charged a wallet and then lost the session before the verdict:
+	// it cannot re-credit a character that left, so it asks this server to hand
+	// the money back. No listing state is touched.
+	AUC_OP_REFUND = 7,
 };
 
 enum e_auction_scope : uint8 {
@@ -84,7 +94,18 @@ struct PendingPayout { // 0x38B9 handoff awaiting the 0x30B9 verdict
 	uint32 account_id;
 	uint32 journal_id; // the journal row this handoff owns
 	time_t sent;
-	bool reaped; // the timeout fallback already wrote the wallet
+	bool reaped;    // the timeout fallback already wrote the wallet
+	uint8 retries;  // handoffs re-sent while the player still had a map link
+};
+// Payouts of one (char_id, auction_id) pair, oldest first. The 0x30B9 verdict
+// cannot name its event, so exactly ONE handoff may be in flight per pair; a
+// second decision for the same lot waits here with its journal row already
+// open instead of writing acc_reg_num directly. That write used to lose the
+// money: the map keeps a cached #CASHPOINTS and overwrites the row on its next
+// save, and two payouts for one pair happen naturally when a bidder is outbid
+// twice inside the verdict window (a sniping war).
+struct PayoutQueue {
+	std::vector<PendingPayout> events;
 };
 // Keyed by (char_id, auction_id): a char_id alone would collapse a seller's
 // concurrent settlements into one entry and pay out the wrong lot (audit
@@ -92,7 +113,10 @@ struct PendingPayout { // 0x38B9 handoff awaiting the 0x30B9 verdict
 uint64 payout_key(uint32 char_id, uint32 auction_id) {
 	return (static_cast<uint64>(char_id) << 32) | auction_id;
 }
-std::unordered_map<uint64, PendingPayout> pending_payouts;
+std::unordered_map<uint64, PayoutQueue> pending_payouts;
+// Journal rows an in-memory handoff already owns. The recovery scan must never
+// pay a row that is merely waiting its turn in a queue.
+std::unordered_set<uint32> payout_journal_busy;
 
 // Durable payout journal (audit P0-4 closure, `auction_payout_journal`):
 // every payout decision is recorded BEFORE it is attempted, so a char crash
@@ -120,10 +144,16 @@ bool payout_journal_open(uint32 char_id, uint32 auction_id, uint32 account_id, u
 	return out_journal_id != 0;
 }
 
-void payout_journal_close(uint32 journal_id, uint8 state) {
-	Sql_Query(sql_handle,
+// Closes a journal row. False when the UPDATE failed: the row is then still
+// PENDING and the recovery scan keeps owning it, so it must stay marked busy
+// only while an in-memory handoff really holds it.
+bool payout_journal_close(uint32 journal_id, uint8 state) {
+	if (SQL_ERROR == Sql_Query(sql_handle,
 		"UPDATE `auction_payout_journal` SET `state`='%u', `updated_at`='%u' WHERE `journal_id`='%u' AND `state`='0'",
-		state, static_cast<uint32>(time(nullptr)), journal_id);
+		state, static_cast<uint32>(time(nullptr)), journal_id))
+		return false;
+	payout_journal_busy.erase(journal_id);
+	return true;
 }
 
 struct ProbeRow { // reconcile rows waiting for their txid probe verdict
@@ -226,53 +256,109 @@ void notify_char(uint32 char_id, uint8 event, uint8 reason, uint32 auction_id, u
 	reply_ack(mapfd, 0x38B6, body, o);
 }
 
-// Cash payout per A12: online -> 0x38B9 instruction (the 0x30B9 verdict
-// drives the offline fallback), offline -> direct acc_reg_num write. The
-// decision is journaled FIRST and no journal row means no money moves.
-// The 0x30B9 reply cannot carry a per-event id, so only ONE handoff per
-// (char_id, auction_id) is allowed in flight; a second payout for the same
-// pair (re-bid refunded again, seller+refund pair) skips the 0x38B9 and the
-// journal row is delivered by the recovery scan instead.
-void cash_payout(uint32 char_id, uint32 auction_id, uint32 amount) {
+// One 0x38B9 instruction. The verdict is matched by (char_id, auction_id)
+// only, which is why the queue below serialises the pair.
+void payout_send(int32 mapfd, uint32 char_id, uint32 auction_id, uint32 amount) {
+	uint8 body[13];
+	uint16 o = 0;
+	auto put32 = [&](int32 v) { memcpy(body + o, &v, 4); o += 4; };
+	put32(static_cast<int32>(char_id));
+	put32(static_cast<int32>(auction_id));
+	put32(static_cast<int32>(amount));
+	body[o++] = 0; // reason: settlement
+	reply_ack(mapfd, 0x38B9, body, o);
+}
+
+// Writes the wallet from the journal row (A12 offline path) and closes it.
+// Only safe while the player has no live map link: the map keeps a cached
+// #CASHPOINTS and overwrites this row on its next account-reg save.
+bool payout_credit_offline(uint32 char_id, const PendingPayout& payout) {
+	int64 new_value = 0;
+	if (!acc_cash_add(static_cast<int64>(payout.account_id), static_cast<int64>(payout.amount), &new_value)) {
+		// Journal stays PENDING: the recovery scan retries until it succeeds.
+		ShowError("auction cash payout failed: char_id=%u auction_id=%u amount=%u\n",
+			char_id, payout.auction_id, payout.amount);
+		return false;
+	}
+	payout_journal_close(payout.journal_id, AUCTION_PAYOUT_FALLBACK_DONE);
+	// Event 6 carries the resulting balance, matching the map's online path.
+	notify_char(char_id, AUCTION_NOTIFY_CASH_CHANGED, AUCTION_REASON_OK, payout.auction_id,
+		static_cast<uint32>(new_value));
+	return true;
+}
+
+// Pumps the pair's queue: drops the resolved head when `drop_head`, then hands
+// the next event to the map — or pays it straight from its journal row when
+// the player has no map link. Returns as soon as one event is either in flight
+// or waiting for a retry, so at most one 0x38B9 is outstanding per pair.
+void payout_pump(uint64 key, uint32 char_id, bool drop_head) {
+	auto it = pending_payouts.find(key);
+	if (it == pending_payouts.end())
+		return;
+	std::vector<PendingPayout>& events = it->second.events;
+	if (drop_head && !events.empty())
+		events.erase(events.begin());
+	while (!events.empty()) {
+		PendingPayout& head = events.front();
+		const int32 mapfd = mapfd_for_char(char_id);
+		if (mapfd >= 0) {
+			payout_send(mapfd, char_id, head.auction_id, head.amount);
+			head.sent = time(nullptr);
+			head.reaped = false;
+			head.retries = 0;
+			return;
+		}
+		if (!payout_credit_offline(char_id, head))
+			return; // stays at the head; the next pass retries
+		events.erase(events.begin());
+	}
+	pending_payouts.erase(key);
+}
+
+// Delivers an already-journaled payout. Queues behind an in-flight handoff of
+// the same lot instead of writing account regs for an online player.
+void cash_payout_deliver(uint32 char_id, uint32 auction_id, uint32 amount, uint32 journal_id) {
+	if (journal_id == 0)
+		return; // nothing was recorded (deleted character): no money moves
+	const uint64 key = payout_key(char_id, auction_id);
+	auto it = pending_payouts.find(key);
+	PendingPayout payout{};
+	payout.auction_id = auction_id;
+	payout.amount = amount;
+	payout.account_id = account_id_of(char_id);
+	payout.journal_id = journal_id;
+	payout.sent = time(nullptr);
+	if (it != pending_payouts.end() && !it->second.events.empty()) {
+		it->second.events.push_back(payout);
+		payout_journal_busy.insert(journal_id);
+		return;
+	}
+	pending_payouts[key] = PayoutQueue{};
+	pending_payouts[key].events.push_back(payout);
+	payout_journal_busy.insert(journal_id);
+	payout_pump(key, char_id, false);
+}
+
+// Opens the payout record. Callers that run inside a settlement transaction
+// must use this and then cash_payout_deliver() after their COMMIT: the record
+// is then durable with the status flip, so a crash in between leaves a PENDING
+// row the recovery scan pays instead of a sold lot whose seller is never paid.
+bool cash_payout_open(uint32 char_id, uint32 auction_id, uint32 amount, uint32& out_journal_id) {
+	out_journal_id = 0;
 	const uint32 account_id = account_id_of(char_id);
-	uint32 journal_id = 0;
-	if (account_id == 0 || !payout_journal_open(char_id, auction_id, account_id, amount, journal_id)) {
+	if (account_id == 0) {
+		// Deleted character: nothing can be paid, but the settlement must not
+		// stall on it forever. Log and let the caller finish.
+		ShowWarning("auction cash payout skipped (no account row): char_id=%u auction_id=%u amount=%u\n",
+			char_id, auction_id, amount);
+		return true;
+	}
+	if (!payout_journal_open(char_id, auction_id, account_id, amount, out_journal_id)) {
 		ShowError("auction payout journal refused the payout (no record, no money): char_id=%u auction_id=%u amount=%u\n",
 			char_id, auction_id, amount);
-		return;
+		return false;
 	}
-	const int32 mapfd = mapfd_for_char(char_id);
-	if (mapfd >= 0 && pending_payouts.count(payout_key(char_id, auction_id)) == 0) {
-		uint8 body[13];
-		uint16 o = 0;
-		auto put32 = [&](int32 v) { memcpy(body + o, &v, 4); o += 4; };
-		put32(static_cast<int32>(char_id));
-		put32(static_cast<int32>(auction_id));
-		put32(static_cast<int32>(amount));
-		body[o++] = 0; // reason: settlement
-		reply_ack(mapfd, 0x38B9, body, o);
-		PendingPayout pending{};
-		pending.auction_id = auction_id;
-		pending.amount = amount;
-		pending.account_id = account_id;
-		pending.journal_id = journal_id;
-		pending.sent = time(nullptr);
-		pending.reaped = false;
-		pending_payouts[payout_key(char_id, auction_id)] = pending;
-		return;
-	}
-	// Offline, or the same lot+char already has a handoff in flight: deliver
-	// straight from the journal row.
-	int64 new_value = 0;
-	if (!acc_cash_add(static_cast<int64>(account_id), static_cast<int64>(amount), &new_value)) {
-		// The journal row stays PENDING: the recovery scan retries until the
-		// write succeeds (e.g. transient SQL failure).
-		ShowError("auction cash payout failed: char_id=%u auction_id=%u amount=%u\n", char_id, auction_id, amount);
-		return;
-	}
-	payout_journal_close(journal_id, AUCTION_PAYOUT_FALLBACK_DONE);
-	// Event 6 carries the resulting balance, matching the map's online path.
-	notify_char(char_id, AUCTION_NOTIFY_CASH_CHANGED, AUCTION_REASON_OK, auction_id, static_cast<uint32>(new_value));
+	return true;
 }
 
 // Single settlement entry for both the 0x30B9 verdict and the reap timeout,
@@ -284,31 +370,40 @@ void cash_payout(uint32 char_id, uint32 auction_id, uint32 amount) {
 // is dropped: the journal rows it left PENDING belong to the recovery scan,
 // which errs toward paying rather than losing the seller's money.
 void payout_resolve(uint32 char_id, uint32 auction_id, bool map_applied) {
-	auto it = pending_payouts.find(payout_key(char_id, auction_id));
-	if (it == pending_payouts.end())
+	const uint64 key = payout_key(char_id, auction_id);
+	auto it = pending_payouts.find(key);
+	if (it == pending_payouts.end() || it->second.events.empty())
 		return; // nothing to correlate; recovery owns the journal rows
-	PendingPayout& pending = it->second;
-	if (pending.reaped) {
+	PendingPayout& head = it->second.events.front();
+	if (head.reaped) {
 		// The timeout fallback already credited the wallet; the late verdict
 		// must not trigger a second write.
 		if (map_applied)
-			ShowWarning("auction cash payout: late verdict after reap, possible double credit, char_id=%u auction_id=%u amount=%u\n", char_id, auction_id, pending.amount);
-		pending_payouts.erase(it);
+			ShowWarning("auction cash payout: late verdict after reap, possible double credit, char_id=%u auction_id=%u amount=%u\n",
+				char_id, auction_id, head.amount);
+		payout_pump(key, char_id, true);
 		return;
 	}
 	if (map_applied) {
-		payout_journal_close(pending.journal_id, AUCTION_PAYOUT_APPLIED);
-		pending_payouts.erase(it);
+		payout_journal_close(head.journal_id, AUCTION_PAYOUT_APPLIED);
+		payout_pump(key, char_id, true);
 		return;
 	}
-	int64 new_value = 0;
-	if (!acc_cash_add(static_cast<int64>(pending.account_id), static_cast<int64>(pending.amount), &new_value)) {
-		ShowError("auction cash payout fallback failed: char_id=%u auction_id=%u amount=%u\n", char_id, auction_id, pending.amount);
-		return; // journal stays PENDING; the recovery scan retries
+	// The map answered "not paid". While the player still has a map link that
+	// is a stale session on its side: re-send instead of writing account regs
+	// the map would overwrite. After the retry budget the handoff is parked for
+	// the reap timer — it may only be paid from the DB once the link is gone.
+	if (const int32 mapfd = mapfd_for_char(char_id); mapfd >= 0) {
+		if (head.retries < 5) {
+			++head.retries;
+			payout_send(mapfd, char_id, head.auction_id, head.amount);
+		}
+		head.sent = time(nullptr);
+		return;
 	}
-	payout_journal_close(pending.journal_id, AUCTION_PAYOUT_FALLBACK_DONE);
-	pending.reaped = true; // wallet credited: a late verdict must not re-add
-	notify_char(char_id, AUCTION_NOTIFY_CASH_CHANGED, AUCTION_REASON_OK, auction_id, static_cast<uint32>(new_value));
+	if (!payout_credit_offline(char_id, head))
+		return; // stays at the head; the next pass retries
+	payout_pump(key, char_id, true);
 }
 
 // Mail helpers: mail_sendmail_in_tx joins the CALLER's transaction (A4 /
@@ -643,6 +738,27 @@ void parse_escrow(int32 fd) {
 		escrow_ack(fd, txid, 0, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL);
 		return;
 	}
+	// escrow_txid is the idempotency key, and the replay check runs FIRST: the
+	// batch path has always done it this way, and the single-item path used to
+	// count the listing cap first. A retried request (first ack lost) therefore
+	// answered LISTING_CAP for a row that already existed at the cap, which the
+	// map then reported as a failed registration. Nothing is inserted on a
+	// replay, so the cap query has nothing to protect until after this check.
+	if (SQL_ERROR == Sql_Query(sql_handle, "SELECT `auction_id` FROM `auction_custom` WHERE `escrow_txid`='%llu' AND `status`='0' LIMIT 1", static_cast<unsigned long long>(txid))) {
+		Sql_Query(sql_handle, "ROLLBACK");
+		escrow_ack(fd, txid, 0, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL);
+		return;
+	}
+	if (SQL_SUCCESS == Sql_NextRow(sql_handle)) {
+		char* data = nullptr; size_t len = 0;
+		Sql_GetData(sql_handle, 0, &data, &len);
+		const uint32 existing = data != nullptr ? strtoul(data, nullptr, 10) : 0;
+		Sql_FreeResult(sql_handle);
+		Sql_Query(sql_handle, "COMMIT");
+		escrow_ack(fd, txid, existing, AUCTION_RESULT_OK, AUCTION_REASON_OK);
+		return;
+	}
+	Sql_FreeResult(sql_handle);
 	bool ok = SQL_ERROR != Sql_Query(sql_handle, "SELECT COUNT(*) FROM `auction_custom` WHERE `seller_char_id`='%u' AND `status` IN (0,1)", char_id);
 	uint64 count = 0;
 	if (ok && SQL_SUCCESS == Sql_NextRow(sql_handle)) {
@@ -668,26 +784,6 @@ void parse_escrow(int32 fd) {
 		return;
 	}
 	uint32 expire = static_cast<uint32>(time(nullptr)) + static_cast<uint32>(duration_h) * 3600;
-	{
-		// escrow_txid doubles as the idempotency key: a retried request for
-		// the same txid violates the txid-keyed lookup and is refused instead
-		// of duplicating the escrow.
-		if (SQL_ERROR == Sql_Query(sql_handle, "SELECT `auction_id` FROM `auction_custom` WHERE `escrow_txid`='%llu' AND `status`='0' LIMIT 1", static_cast<unsigned long long>(txid))) {
-			Sql_Query(sql_handle, "ROLLBACK");
-			escrow_ack(fd, txid, 0, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL);
-			return;
-		}
-		if (SQL_SUCCESS == Sql_NextRow(sql_handle)) {
-			char* data = nullptr; size_t len = 0;
-			Sql_GetData(sql_handle, 0, &data, &len);
-			const uint32 existing = data != nullptr ? strtoul(data, nullptr, 10) : 0;
-			Sql_FreeResult(sql_handle);
-			Sql_Query(sql_handle, "COMMIT");
-			escrow_ack(fd, txid, existing, AUCTION_RESULT_OK, AUCTION_REASON_OK);
-			return;
-		}
-		Sql_FreeResult(sql_handle);
-	}
 	if (!insert_auction_row(txid, char_id, seller, price, buy_now, currency, fee_permille, deposit_permille, expire, it, item_type, blob_version, auction_id)) {
 		Sql_Query(sql_handle, "ROLLBACK");
 		escrow_ack(fd, txid, 0, AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL);
@@ -1067,10 +1163,43 @@ void parse_bid(int32 fd) {
 	// Journal entry: the audit backstop for the bid-deduction crash window
 	// (ADR §9.2 solution 1 — report, never auto-fix).
 	Sql_Query(sql_handle, "INSERT INTO `auction_bid_journal` (`auction_id`,`bidder_char_id`,`price`,`currency`,`created_at`) VALUES ('%u','%u','%u','%u','%u')", auction_id, bidder_char_id, price, currency, static_cast<uint32>(time(nullptr)));
-	// Refund the previous top bidder inside the same transaction (zeny path).
+	// Refund the previous top bidder inside the same transaction. A failed zeny
+	// refund must abort the bid: committing anyway left the outbid player's
+	// money in limbo with no journal row to recover it from (only the error was
+	// logged, the transaction still committed).
 	if (row.top_bidder_char_id != 0 && row.currency == AUCTION_CURRENCY_ZENY) {
-		if (!mail_zeny(row.top_bidder_char_id, row.top_bidder_name, zeny_mail_amount(row.price_now), "拍卖行出价被超越"))
-			ShowError("auction outbid refund mail failed: char_id=%u auction_id=%u price=%u\n", row.top_bidder_char_id, auction_id, row.price_now);
+		if (!mail_zeny(row.top_bidder_char_id, row.top_bidder_name, zeny_mail_amount(row.price_now), "拍卖行出价被超越")) {
+			ShowError("auction outbid refund mail failed, rolling the bid back: char_id=%u auction_id=%u price=%u\n",
+				row.top_bidder_char_id, auction_id, row.price_now);
+			Sql_Query(sql_handle, "ROLLBACK");
+			uint8 body[19];
+			memcpy(body, &bidder_char_id, 4);
+			memcpy(body + 4, &auction_id, 4);
+			body[12] = AUCTION_RESULT_FAIL;
+			body[13] = AUCTION_REASON_INTERNAL;
+			body[14] = currency;
+			memcpy(body + 15, &row.price_now, 4);
+			reply_ack(fd, 0x38B5, body, 19);
+			return;
+		}
+	}
+	// Same for the cash refund: record it in the bid transaction, deliver after
+	// the commit. Before this, a crash between COMMIT and the payout lost the
+	// previous bidder's cash with no journal row.
+	uint32 outbid_journal = 0;
+	if (row.top_bidder_char_id != 0 && row.currency == AUCTION_CURRENCY_CASH) {
+		if (!cash_payout_open(row.top_bidder_char_id, auction_id, row.price_now, outbid_journal)) {
+			Sql_Query(sql_handle, "ROLLBACK");
+			uint8 body[19];
+			memcpy(body, &bidder_char_id, 4);
+			memcpy(body + 4, &auction_id, 4);
+			body[12] = AUCTION_RESULT_FAIL;
+			body[13] = AUCTION_REASON_INTERNAL;
+			body[14] = currency;
+			memcpy(body + 15, &row.price_now, 4);
+			reply_ack(fd, 0x38B5, body, 19);
+			return;
+		}
 	}
 	const bool committed = SQL_ERROR != Sql_Query(sql_handle, "COMMIT");
 	if (!committed) {
@@ -1084,10 +1213,10 @@ void parse_bid(int32 fd) {
 		reply_ack(fd, 0x38B5, body, 19);
 		return;
 	}
-	// Post-commit: cash refunds to the previous bidder (online -> 0x38B9,
+	// Post-commit: the cash refund to the previous bidder (online -> 0x38B9,
 	// offline -> acc_reg_num) and the outbid notification.
-	if (row.top_bidder_char_id != 0 && row.currency == AUCTION_CURRENCY_CASH)
-		cash_payout(row.top_bidder_char_id, auction_id, row.price_now);
+	if (outbid_journal != 0)
+		cash_payout_deliver(row.top_bidder_char_id, auction_id, row.price_now, outbid_journal);
 	if (row.top_bidder_char_id != 0)
 		notify_char(row.top_bidder_char_id, AUCTION_NOTIFY_OUTBID, AUCTION_REASON_OK, auction_id, price);
 	uint8 body[19];
@@ -1171,17 +1300,29 @@ bool settle_one(uint32 auction_id) {
 			return false;
 		}
 	}
+	// The payout amount is capped at the wallet ceiling: a legacy row priced
+	// above INT_MAX must not wrap acc_cash_add (audit P2-4).
+	const uint32 cash_gain = static_cast<uint32>(std::min<uint64>(seller_gain, MAX_CASHPOINT));
+	uint32 cash_journal = 0;
+	if (row.top_bidder_char_id != 0 && row.currency == AUCTION_CURRENCY_CASH) {
+		// Journal the decision INSIDE the settlement transaction: a crash
+		// between COMMIT and the delivery then leaves a PENDING row the
+		// recovery scan pays, instead of a SOLD lot whose seller never gets
+		// the money (the row used to be journaled only after the commit).
+		if (!cash_payout_open(row.seller_char_id, auction_id, cash_gain, cash_journal)) {
+			Sql_Query(sql_handle, "ROLLBACK");
+			return false;
+		}
+	}
 	if (SQL_ERROR == Sql_Query(sql_handle, "COMMIT")) {
 		return false;
 	}
-	// Post-commit notifications and cash payout (A12 async path). The payout
-	// amount is capped at the wallet ceiling: a legacy row priced above
-	// INT_MAX must not wrap acc_cash_add (audit P2-4).
+	// Post-commit notifications and the cash handoff (A12 async path).
 	if (row.top_bidder_char_id != 0) {
 		notify_char(row.seller_char_id, AUCTION_NOTIFY_SOLD, AUCTION_REASON_OK, auction_id, row.price_now);
 		notify_char(row.top_bidder_char_id, AUCTION_NOTIFY_DELIVERED, AUCTION_REASON_OK, auction_id, row.price_now);
-		if (row.currency == AUCTION_CURRENCY_CASH)
-			cash_payout(row.seller_char_id, auction_id, static_cast<uint32>(std::min<uint64>(seller_gain, MAX_CASHPOINT)));
+		if (cash_journal != 0)
+			cash_payout_deliver(row.seller_char_id, auction_id, cash_gain, cash_journal);
 	} else {
 		notify_char(row.seller_char_id, AUCTION_NOTIFY_EXPIRED, AUCTION_REASON_OK, auction_id, 0);
 	}
@@ -1488,21 +1629,81 @@ void parse_op(int32 fd) {
 					return;
 				}
 			}
+			// Journal both cash decisions inside the settlement transaction, so
+			// a crash right after COMMIT leaves recoverable PENDING rows instead
+			// of a sold lot whose seller/refunded bidder is never paid.
+			const uint32 cash_gain = static_cast<uint32>(std::min<uint64>(seller_gain, MAX_CASHPOINT));
+			const uint32 cash_refund = static_cast<uint32>(std::min<uint64>(row.price_now, MAX_CASHPOINT));
+			uint32 seller_journal = 0;
+			uint32 bidder_journal = 0;
+			if (row.currency == AUCTION_CURRENCY_CASH
+				&& !cash_payout_open(row.seller_char_id, auction_id, cash_gain, seller_journal)) {
+				Sql_Query(sql_handle, "ROLLBACK");
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, price);
+				return;
+			}
+			if (refund_bidder && row.currency == AUCTION_CURRENCY_CASH
+				&& !cash_payout_open(row.top_bidder_char_id, auction_id, cash_refund, bidder_journal)) {
+				Sql_Query(sql_handle, "ROLLBACK");
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, price);
+				return;
+			}
 			if (SQL_ERROR == Sql_Query(sql_handle, "COMMIT")) {
 				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, price);
 				return;
 			}
-			// Post-commit cash payout + notifications; amounts capped at the
+			// Post-commit cash handoff + notifications; amounts capped at the
 			// wallet ceiling for legacy rows priced above INT_MAX (audit P2-4).
-			if (row.currency == AUCTION_CURRENCY_CASH)
-				cash_payout(row.seller_char_id, auction_id, static_cast<uint32>(std::min<uint64>(seller_gain, MAX_CASHPOINT)));
-			if (refund_bidder && row.currency == AUCTION_CURRENCY_CASH)
-				cash_payout(row.top_bidder_char_id, auction_id, static_cast<uint32>(std::min<uint64>(row.price_now, MAX_CASHPOINT)));
+			if (seller_journal != 0)
+				cash_payout_deliver(row.seller_char_id, auction_id, cash_gain, seller_journal);
+			if (bidder_journal != 0)
+				cash_payout_deliver(row.top_bidder_char_id, auction_id, cash_refund, bidder_journal);
 			if (refund_bidder)
 				notify_char(row.top_bidder_char_id, AUCTION_NOTIFY_OUTBID, AUCTION_REASON_OK, auction_id, price);
 			notify_char(row.seller_char_id, AUCTION_NOTIFY_SOLD, AUCTION_REASON_OK, auction_id, price);
 			ack(AUCTION_RESULT_OK, AUCTION_REASON_OK, currency, price);
 			break;
+		}
+		case AUC_OP_REFUND: {
+			// A rejected bid / buy-now whose player had already left the map:
+			// the deduction is still applied, and the map has nobody to credit.
+			// Give it back here — zeny by RODEX mail (works with the player
+			// offline), cash through the payout journal (online -> the map
+			// holding the session, offline -> acc_reg_num).
+			if (price == 0 || auction_id == 0) {
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INVALID_PRICE, currency, 0);
+				return;
+			}
+			if (currency == AUCTION_CURRENCY_CASH) {
+				uint32 journal_id = 0;
+				if (!cash_payout_open(char_id, auction_id, price, journal_id)) {
+					ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, 0);
+					return;
+				}
+				cash_payout_deliver(char_id, auction_id, price, journal_id);
+				ack(AUCTION_RESULT_OK, AUCTION_REASON_OK, currency, price);
+				return;
+			}
+			char refund_name[NAME_LENGTH];
+			if (!char_name(char_id, refund_name, NAME_LENGTH)) {
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, 0);
+				return;
+			}
+			if (SQL_ERROR == Sql_Query(sql_handle, "START TRANSACTION")) {
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, 0);
+				return;
+			}
+			if (!mail_zeny(char_id, refund_name, zeny_mail_amount(price), "拍卖行出价退回")) {
+				Sql_Query(sql_handle, "ROLLBACK");
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, 0);
+				return;
+			}
+			if (SQL_ERROR == Sql_Query(sql_handle, "COMMIT")) {
+				ack(AUCTION_RESULT_FAIL, AUCTION_REASON_INTERNAL, currency, 0);
+				return;
+			}
+			ack(AUCTION_RESULT_OK, AUCTION_REASON_OK, currency, price);
+			return;
 		}
 		case AUC_OP_SETTLE_DUE: {
 			// Char-side scan + per-row atomic settlement (ADR A4).
@@ -1662,40 +1863,57 @@ TIMER_FUNC(reconcile_timer){
 		}
 		const ProbeRow row = it->second;
 		reconcile_probes.erase(it++);
+		ShowWarning("auction reconcile: probe timed out, resolving auction_id=%u as dead\n", row.auction_id);
 		resolve_dead_escrow(row);
 	}
 	// (1) RETURN_PENDING -> mail + CLOSED, one transaction per row so a crash
 	// between the mail insert and the status flip cannot re-send the item on
 	// the next pass (audit P0-3).
-	if (SQL_ERROR == Sql_Query(sql_handle, "SELECT `auction_id`,`seller_char_id`,`seller_name`,`item_blob` FROM `auction_custom` WHERE `status`='3'")) {
-		Sql_FreeResult(sql_handle);
-	} else {
+	//
+	// Every row is copied out BEFORE any work: Sql_Query() calls
+	// Sql_FreeResult() on the connection, so a nested query inside a
+	// Sql_NextRow loop (char_name, START TRANSACTION, mail_item, UPDATE)
+	// destroys the cursor and silently ends the loop after the first row.
+	// That is why return mails only ever went out one per pass.
+	struct ReturnRow {
+		uint32 auction_id;
+		uint32 seller_char_id;
+		char seller[NAME_LENGTH];
+		struct item it;
+	};
+	std::vector<ReturnRow> returns;
+	if (SQL_ERROR != Sql_Query(sql_handle, "SELECT `auction_id`,`seller_char_id`,`seller_name`,`item_blob` FROM `auction_custom` WHERE `status`='3'")) {
 		while (SQL_SUCCESS == Sql_NextRow(sql_handle)) {
 			auto col = [&](int32 i) { char* d = nullptr; size_t l = 0; Sql_GetData(sql_handle, i, &d, &l); return d != nullptr ? d : "0"; };
-			const uint32 auction_id = strtoul(col(0), nullptr, 10);
-			const uint32 seller_char_id = strtoul(col(1), nullptr, 10);
-			char seller[NAME_LENGTH];
-			safestrncpy(seller, col(2), NAME_LENGTH);
+			ReturnRow row{};
+			row.auction_id = strtoul(col(0), nullptr, 10);
+			row.seller_char_id = strtoul(col(1), nullptr, 10);
+			safestrncpy(row.seller, col(2), NAME_LENGTH);
 			size_t len = 0;
 			char* blob = nullptr;
 			Sql_GetData(sql_handle, 3, &blob, &len);
-			struct item it;
-			memset(&it, 0, sizeof(it));
 			if (blob != nullptr && len >= AUCTION_ITEM_BLOB_SIZE)
-				memcpy(&it, blob, AUCTION_ITEM_BLOB_SIZE);
-			char_name(seller_char_id, seller, NAME_LENGTH);
-			if (SQL_ERROR == Sql_Query(sql_handle, "START TRANSACTION"))
-				continue;
-			if (mail_item(seller_char_id, seller, it, "拍卖行退回")
-				&& SQL_ERROR != Sql_Query(sql_handle, "UPDATE `auction_custom` SET `status`='4' WHERE `auction_id`='%u' AND `status`='3'", auction_id)
-				&& Sql_NumRowsAffected(sql_handle) != 0
-				&& SQL_ERROR != Sql_Query(sql_handle, "COMMIT")) {
-				notify_char(seller_char_id, AUCTION_NOTIFY_RETURNED, AUCTION_REASON_OK, auction_id, 0);
-			} else {
-				Sql_Query(sql_handle, "ROLLBACK");
-			}
+				memcpy(&row.it, blob, AUCTION_ITEM_BLOB_SIZE);
+			returns.push_back(row);
 		}
-		Sql_FreeResult(sql_handle);
+	}
+	Sql_FreeResult(sql_handle);
+	for (const ReturnRow& row : returns) {
+		char seller[NAME_LENGTH];
+		safestrncpy(seller, row.seller, NAME_LENGTH);
+		// The live char row wins; the stored seller name stays the fallback
+		// (char_name leaves `seller` untouched when the row is gone).
+		char_name(row.seller_char_id, seller, NAME_LENGTH);
+		if (SQL_ERROR == Sql_Query(sql_handle, "START TRANSACTION"))
+			continue;
+		if (mail_item(row.seller_char_id, seller, row.it, "拍卖行退回")
+			&& SQL_ERROR != Sql_Query(sql_handle, "UPDATE `auction_custom` SET `status`='4' WHERE `auction_id`='%u' AND `status`='3'", row.auction_id)
+			&& Sql_NumRowsAffected(sql_handle) != 0
+			&& SQL_ERROR != Sql_Query(sql_handle, "COMMIT")) {
+			notify_char(row.seller_char_id, AUCTION_NOTIFY_RETURNED, AUCTION_REASON_OK, row.auction_id, 0);
+		} else {
+			Sql_Query(sql_handle, "ROLLBACK");
+		}
 	}
 	// (2) Stale ESCROWING rows -> probe the owning map server (txid liveness).
 	// The creation time travels in the txid's high bits (time << 20 | counter),
@@ -1705,36 +1923,54 @@ TIMER_FUNC(reconcile_timer){
 	// which stranded every stuck ESCROWING row on the board cap forever
 	// (audit P1-3).
 	const uint32 cutoff = static_cast<uint32>(time(nullptr)) - AUCTION_ESCROW_RECLAIM_TIMEOUT;
+	// Collected before probing: account_id_of()/mapfd_for_char() issue their
+	// own queries, which free the cursor this loop is reading.
+	struct StaleRow {
+		uint32 auction_id;
+		uint64 txid;
+		uint32 seller_char_id;
+		uint64 unique_id;
+	};
+	std::vector<StaleRow> stale;
 	if (SQL_ERROR == Sql_Query(sql_handle, "SELECT `auction_id`,`escrow_txid`,`seller_char_id`,`unique_id` FROM `auction_custom` WHERE `status`='0' AND (`escrow_txid` DIV 1048576) <= '%u'", cutoff)) {
 		Sql_FreeResult(sql_handle);
 		return 0;
 	}
 	while (SQL_SUCCESS == Sql_NextRow(sql_handle)) {
 		auto col = [&](int32 i) { char* d = nullptr; size_t l = 0; Sql_GetData(sql_handle, i, &d, &l); return d != nullptr ? d : "0"; };
-		ProbeRow row{};
+		StaleRow row{};
 		row.auction_id = strtoul(col(0), nullptr, 10);
-		const uint64 txid = strtoull(col(1), nullptr, 10);
+		row.txid = strtoull(col(1), nullptr, 10);
 		row.seller_char_id = strtoul(col(2), nullptr, 10);
-		row.account_id = account_id_of(row.seller_char_id);
 		row.unique_id = strtoull(col(3), nullptr, 10);
+		stale.push_back(row);
+	}
+	Sql_FreeResult(sql_handle);
+	if (!stale.empty())
+		ShowWarning("auction reconcile: %u stale escrow row(s) to probe\n", static_cast<uint32>(stale.size()));
+	for (const StaleRow& entry : stale) {
+		if (reconcile_probes.count(entry.txid) != 0)
+			continue; // already waiting for a verdict (or its timeout)
+		ProbeRow row{};
+		row.auction_id = entry.auction_id;
+		row.seller_char_id = entry.seller_char_id;
+		row.account_id = account_id_of(entry.seller_char_id);
+		row.unique_id = entry.unique_id;
 		row.sent = time(nullptr);
-		if (reconcile_probes.count(txid) != 0)
-			continue;
-		const int32 mapfd = mapfd_for_char(row.seller_char_id);
+		const int32 mapfd = mapfd_for_char(entry.seller_char_id);
 		// Probe regardless of the seller's own presence: the map that owns
 		// the pending escrow state is the one this map server list holds. A
 		// seller with no map link queues the row for the probe timeout above
 		// instead of parking it forever (audit P1-3).
-		if (mapfd < 0) {
-			reconcile_probes[txid] = row;
-			continue;
+		if (mapfd >= 0) {
+			uint8 body[8];
+			memcpy(body, &entry.txid, 8);
+			reply_ack(mapfd, 0x38B7, body, 8);
 		}
-		uint8 body[8];
-		memcpy(body, &txid, 8);
-		reply_ack(mapfd, 0x38B7, body, 8);
-		reconcile_probes[txid] = row;
+		reconcile_probes[entry.txid] = row;
+		ShowWarning("auction reconcile: probing stale escrow auction_id=%u txid=%llu (map=%d)\n",
+			entry.auction_id, static_cast<unsigned long long>(entry.txid), mapfd);
 	}
-	Sql_FreeResult(sql_handle);
 	return 0;
 }
 
@@ -1764,46 +2000,99 @@ void parse_cash_reply(int32 fd) {
 TIMER_FUNC(payout_reap_timer){
 	const time_t now = time(nullptr);
 	for (auto it = pending_payouts.begin(); it != pending_payouts.end();) {
-		// Handoffs that never got a verdict fall back to the offline write;
-		// the entry stays with its reaped marker so a late verdict cannot
-		// trigger a second write (audit P0-4).
-		if (!it->second.reaped && it->second.sent + AUCTION_PAYOUT_REPLY_TIMEOUT < now) {
-			const uint32 reap_char_id = static_cast<uint32>((it->first >> 32) & 0xFFFFFFFFu);
-			payout_resolve(reap_char_id, it->second.auction_id, false);
-		}
-		// Reaped entries linger only for the late-verdict grace window.
-		if (it->second.reaped && it->second.sent + 600 < now)
+		if (it->second.events.empty()) {
 			it = pending_payouts.erase(it);
-		else
+			continue;
+		}
+		const uint64 key = it->first;
+		const uint32 char_id = static_cast<uint32>((key >> 32) & 0xFFFFFFFFu);
+		PendingPayout& head = it->second.events.front();
+		if (head.sent + AUCTION_PAYOUT_REPLY_TIMEOUT >= now) {
 			++it;
+			continue;
+		}
+		// A live map link means the handoff may still land, and re-sending is
+		// the only non-lossy move: writing account regs here would be
+		// overwritten by the map's cached #CASHPOINTS (that write is exactly
+		// how an online refund used to disappear). A verdict is never lost on
+		// an intact link — the map always answers — so a timeout means it
+		// never processed the request. Bounded re-sends, then the journal row
+		// simply stays PENDING until the link is gone.
+		const int32 mapfd = mapfd_for_char(char_id);
+		if (mapfd >= 0) {
+			if (head.retries < 5) {
+				++head.retries;
+				head.sent = now;
+				payout_send(mapfd, char_id, head.auction_id, head.amount);
+				ShowError("auction cash payout: no verdict from map, resending char_id=%u auction_id=%u amount=%u retry=%u\n",
+					char_id, head.auction_id, head.amount, head.retries);
+			} else if (head.retries == 5) {
+				++head.retries; // log the give-up once, then stay quiet
+				ShowError("auction cash payout: map link alive but silent, journal %u left PENDING for the recovery scan (char_id=%u auction_id=%u)\n",
+					head.journal_id, char_id, head.auction_id);
+			}
+			++it;
+			continue;
+		}
+		if (!payout_credit_offline(char_id, head)) {
+			head.sent = now; // retry on the next pass
+			++it;
+			continue;
+		}
+		// The queue may drain completely (which erases the map entry), so
+		// restart the walk instead of using the invalidated iterator.
+		payout_pump(key, char_id, true);
+		it = pending_payouts.begin();
 	}
 	// Recovery scan (audit P0-4 crash window): PENDING journal rows older
-	// than the verdict window are settled offline. This re-drives the rows a
-	// char crash left behind between the journal insert and the wallet write
-	// (in-memory handoffs are already consumed by the reap loop above, whose
-	// writes close their journal rows, so the two paths cannot double-pay).
-	if (SQL_ERROR == Sql_Query(sql_handle,
+	// than the verdict window are settled, so a char crash between the journal
+	// insert and the wallet write cannot lose the money. Rows still owned by an
+	// in-memory queue are skipped (the queue is their single owner), and an
+	// online player is re-driven through the map rather than written straight
+	// into account regs.
+	struct JournalRow {
+		uint32 journal_id;
+		uint32 char_id;
+		uint32 account_id;
+		uint32 auction_id;
+		uint32 amount;
+	};
+	std::vector<JournalRow> pending_rows;
+	if (SQL_ERROR != Sql_Query(sql_handle,
 		"SELECT `journal_id`,`char_id`,`account_id`,`auction_id`,`amount` FROM `auction_payout_journal` WHERE `state`='0' AND `updated_at`<='%u'",
 		static_cast<uint32>(now) - AUCTION_PAYOUT_RECOVER_AFTER)) {
-		Sql_FreeResult(sql_handle);
-	} else {
 		while (SQL_SUCCESS == Sql_NextRow(sql_handle)) {
 			auto col = [&](int32 i) { char* d = nullptr; size_t l = 0; Sql_GetData(sql_handle, i, &d, &l); return d != nullptr ? d : "0"; };
-			const uint32 journal_id = strtoul(col(0), nullptr, 10);
-			const uint32 char_id = strtoul(col(1), nullptr, 10);
-			const uint32 account_id = strtoul(col(2), nullptr, 10);
-			const uint32 auction_id = strtoul(col(3), nullptr, 10);
-			const uint32 amount = strtoul(col(4), nullptr, 10);
-			int64 new_value = 0;
-			if (!acc_cash_add(static_cast<int64>(account_id), static_cast<int64>(amount), &new_value)) {
-				ShowError("auction payout recovery failed: char_id=%u auction_id=%u amount=%u\n", char_id, auction_id, amount);
-				continue; // stays PENDING; retried on the next pass
-			}
-			payout_journal_close(journal_id, AUCTION_PAYOUT_FALLBACK_DONE);
-			notify_char(char_id, AUCTION_NOTIFY_CASH_CHANGED, AUCTION_REASON_OK, auction_id, static_cast<uint32>(new_value));
-			ShowInfo("auction payout recovered from journal: char_id=%u auction_id=%u amount=%u\n", char_id, auction_id, amount);
+			JournalRow row{};
+			row.journal_id = strtoul(col(0), nullptr, 10);
+			row.char_id = strtoul(col(1), nullptr, 10);
+			row.account_id = strtoul(col(2), nullptr, 10);
+			row.auction_id = strtoul(col(3), nullptr, 10);
+			row.amount = strtoul(col(4), nullptr, 10);
+			pending_rows.push_back(row);
 		}
-		Sql_FreeResult(sql_handle);
+	}
+	Sql_FreeResult(sql_handle);
+	for (const JournalRow& row : pending_rows) {
+		if (payout_journal_busy.count(row.journal_id) != 0)
+			continue; // a live handoff owns this row
+		if (mapfd_for_char(row.char_id) >= 0) {
+			// Still online: hand it to the map so the wallet write goes
+			// through the session that holds the cached balance.
+			cash_payout_deliver(row.char_id, row.auction_id, row.amount, row.journal_id);
+			continue;
+		}
+		int64 new_value = 0;
+		if (!acc_cash_add(static_cast<int64>(row.account_id), static_cast<int64>(row.amount), &new_value)) {
+			ShowError("auction payout recovery failed: char_id=%u auction_id=%u amount=%u\n",
+				row.char_id, row.auction_id, row.amount);
+			continue; // stays PENDING; retried on the next pass
+		}
+		payout_journal_close(row.journal_id, AUCTION_PAYOUT_FALLBACK_DONE);
+		notify_char(row.char_id, AUCTION_NOTIFY_CASH_CHANGED, AUCTION_REASON_OK, row.auction_id,
+			static_cast<uint32>(new_value));
+		ShowInfo("auction payout recovered from journal: char_id=%u auction_id=%u amount=%u\n",
+			row.char_id, row.auction_id, row.amount);
 	}
 	return 0;
 }
@@ -1844,5 +2133,6 @@ void int_auction_custom_final(void) {
 	}
 	reconcile_probes.clear();
 	pending_payouts.clear();
+	payout_journal_busy.clear();
 }
 // ===== 拍卖行系统：结束 =====

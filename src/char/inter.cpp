@@ -89,7 +89,13 @@ int32 inter_recv_packet_length[] = {
 	 6, static_cast<int32>(6 + sizeof(s_autoplay_config)),
 	// ===== 挂机系统：结束 =====
 	// ===== 拍卖行系统：开始 =====
-	 152,111, 14,20,  0,11, 18,11, -1,-1,  0, 0,  0, 0,	// 30B0-  Autoplay(B0/B1) + Auction house(B2-B9 fixed; BA/BB v2 batch variable len.W; B6 unused)
+	// 0x30BC (LISTING_COUNTS_REQ, 6 bytes fixed) MUST be registered here:
+	// this table is the gate inter_parse_frommap() checks before dispatch, so a
+	// 0 leaves the parse arm in int_auction_custom.cpp unreachable and every
+	// map->char count request answers "Unknown packet ... disconnecting".
+	// The map server sends one on every CZ_AUCTION_OPEN, which made opening
+	// the auction window drop the whole inter link.
+	 152,111, 14,20,  0,11, 18,11, -1,-1,  6, 0,  0, 0,	// 30B0-  Autoplay(B0/B1) + Auction house(B2-B9 fixed; BA/BB v2 batch variable len.W; BC counts; B6 unused)
 	// ===== 拍卖行系统：结束 =====
 };
 

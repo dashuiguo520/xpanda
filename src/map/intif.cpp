@@ -3791,7 +3791,9 @@ bool intif_autoplay_save(uint32 char_id, const s_autoplay_config& config) {
 // Wire layouts are documented in src/map/auction_custom.cpp.
 bool intif_auction_search(map_session_data& sd, uint8 scope, uint16 page, uint8 currency, uint8 type, uint8 refine_min, uint8 refine_max, uint32 price_min, uint32 price_max, uint8 sort, uint8 nameid_count, const uint16* nameids, uint8 board_kind) {
 	if (CheckForCharServer()) return false;
-	const uint8 count = (nameids != nullptr && nameid_count > AUCTION_MAX_NAMEID_FILTERS) ? AUCTION_MAX_NAMEID_FILTERS : nameid_count;
+	// Clamp unconditionally: with a null list a count above the wire capacity
+	// would memcpy from nullptr (and read past the caller's array otherwise).
+	const uint8 count = nameid_count > AUCTION_MAX_NAMEID_FILTERS ? AUCTION_MAX_NAMEID_FILTERS : nameid_count;
 	WFIFOHEAD(inter_fd, 152);
 	WFIFOW(inter_fd, 0) = 0x30B2;
 	WFIFOL(inter_fd, 2) = sd.status.char_id;

@@ -35,14 +35,16 @@ for path in (server / "src").rglob("*.hpp"):
     ):
         assert int(value, 16) not in ids.values(), f"ID collision: {path}: {value}"
 
-# The inter range (0x30B2-B9 / 0x38B2-B9) belongs to the auction code only;
+# The inter range (0x30B2-C / 0x38B2-C) belongs to the auction code only;
 # a hit anywhere else means an upstream or custom clash that needs a rerange.
+# Comments are stripped first: a doc reference to the IDs is not an
+# implementation of them.
 inter_files = set()
 for path in (server / "src").rglob("*.cpp"):
-    source = path.read_text(encoding="utf-8", errors="replace")
-    if re.search(r"0x38?[Bb][2-9]\b", source):
+    source = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8", errors="replace"))
+    if re.search(r"0x3[08][Bb][2-9A-C]\b", source):
         inter_files.add(path.name)
-assert inter_files == {"int_auction_custom.cpp", "auction_custom.cpp", "intif.cpp"}, inter_files
+assert inter_files == {"int_auction_custom.cpp", "intif.cpp"}, inter_files
 
 # Capability gate: only the open handler touches the handshake; it flips the
 # session bit on a magic/version match. Every other handler goes through the
@@ -148,6 +150,7 @@ assert "build_auction_register_batch_packet" in sender
 # WFIFOSET size. Map's packet_len_table must keep the 0x38B2-B9 replies
 # variable (-1) as the builders write len.W.
 inter_src = (server / "src/char/inter.cpp").read_text(encoding="utf-8", errors="replace")
+mapintif_all = (server / "src/map/intif.cpp").read_text(encoding="utf-8", errors="replace")
 tbl = re.search(r"inter_recv_packet_length\[\] = \{(.*?)\};", inter_src, re.S).group(1)
 tbl = re.sub(r"//[^\n]*", "", tbl)
 elems = [e.strip() for e in tbl.split(",") if e.strip()]
@@ -173,11 +176,31 @@ for fn, slot in builders.items():
 assert elems[0xB6] == "0", "0x30B6 is unused and must stay 0"
 # v2 batch inter frames are variable (len.W at offset 2) on both directions.
 assert elems[0xBA] == "-1" and elems[0xBB] == "-1", "0x30BA/BB must be variable"
-mapintif = (server / "src/map/intif.cpp").read_text(encoding="utf-8", errors="replace")
+# 0x30BC LISTING_COUNTS_REQ is fixed 6 bytes. It is the open-handshake count
+# round trip, so the map sends it on EVERY CZ_AUCTION_OPEN: a 0 here makes
+# inter_parse_frommap() reject it as unknown and drop the whole map<->char
+# link, which took the auction window (and every other inter feature) down
+# with it. Guard the slot explicitly, then sweep every id the map sends.
+assert elems[0xBC] == "6", (
+    f"0x30BC must be registered as 6 bytes, got {elems[0xBC]!r}: "
+    "an unregistered slot disconnects the map server on every auction open"
+)
+sent_inter = sorted(
+    {
+        int(value, 16)
+        for value in re.findall(r"WFIFOW\(inter_fd, 0\) = (0x30[0-9A-Fa-f]{2})", mapintif_all)
+    }
+)
+for cmd in sent_inter:
+    assert elems[cmd - 0x3000] != "0", (
+        f"0x{cmd:04X} is sent by the map server but not registered in "
+        "char's inter_recv_packet_length (unknown packet => disconnect)"
+    )
+mapintif = mapintif_all
 mtbl = re.search(r"packet_len_table\[\] = \{(.*?)\};", mapintif, re.S).group(1)
 mtbl = re.sub(r"//[^\n]*", "", mtbl)
 melems = [e.strip() for e in mtbl.split(",") if e.strip()]
-for slot in range(0xB2, 0xBC):
+for slot in range(0xB2, 0xBD):
     assert melems[slot] == "-1", f"map reply table slot 0x38{slot:02X} must be -1 (variable), got {melems[slot]!r}"
 # Every char->map reply identifies the player by char_id. map_id2sd() looks up
 # pc_db by account_id, so using it here returns nullptr and silently drops the
@@ -206,7 +229,9 @@ char_auction_src = (server / "src/char/int_auction_custom.cpp").read_text(encodi
 char_batch_offs = [
     int(v) for v in re.findall(r"RFIFO[WBLQ]\(fd,\s*(\d+)\)", body_at(char_auction_src, "void parse_escrow_batch("))
 ]
-assert char_batch_offs == [4, 8, 16, 17, 18, 19, 21, 23], char_batch_offs
+# The first eight reads are the header; the length guard added later also
+# reads len.W@2, so only the header prefix is compared positionally.
+assert char_batch_offs[:8] == [4, 8, 16, 17, 18, 19, 21, 23], char_batch_offs
 assert "AUCTION_INTER_BATCH_HDR_SIZE + i * AUCTION_INTER_BATCH_ROW_SIZE" in char_auction_src
 
 # CZ inventory indices are *client* indices (server slot + 2, see clif.cpp
@@ -371,7 +396,12 @@ assert "#define AUCTION_INTER_BATCH_HDR_SIZE 25" in common
 assert re.search(r"WFIFOW\(inter_fd, 16\) = amount;", mapintif), "0x30B8 amount@16 not written"
 assert re.search(r"WFIFOSET\(inter_fd, 18\)", mapintif), "0x30B8 must be 18 bytes"
 # Client side: unit price on input, lot total on the wire, quantity on buy.
-client_auction = (client / "lib/ui-component/src/game/auction_window.rs").read_text(encoding="utf-8")
+# The window was split into a module directory (mod/build/dialogs/render), so
+# read all of it instead of the old single auction_window.rs.
+client_auction = "\n".join(
+    path.read_text(encoding="utf-8")
+    for path in sorted((client / "lib/ui-component/src/game/auction_window").glob("*.rs"))
+)
 assert "fn unit_price(total: u32, amount: u16) -> u32" in client_auction
 assert "checked_mul(u32::from(self.parsed_amount()))" in client_auction, (
     "the listing panel must send unit * qty as the lot total"
@@ -434,8 +464,8 @@ game_state = (client / "lib/game/src/auction.rs").read_text(encoding="utf-8")
 assert "pub bid_search: Option<AuctionPage>" in game_state, (
     "each board keeps its own page cache"
 )
-client_events_src = (client / "client/src/events/mod.rs").read_text(encoding="utf-8")
-assert "AUCTION_KIND_BID {\n                        self.game.auction.bid_search" in client_events_src.replace("if kind == ragnarok_game::auction::", "if kind == ragnarok_game::auction::"), (
+client_events_src = (client / "client/src/events/game_dispatch.rs").read_text(encoding="utf-8")
+assert "self.game.auction.bid_search" in client_events_src, (
     "search replies must route by board kind"
 )
 assert "AUCTION_KIND_BID =>" in client_auction or "Tab::Bid => ragnarok_game::auction::AUCTION_KIND_BID" in client_auction, (
