@@ -3824,11 +3824,15 @@ that job. The arrays are written to the invoking character:
 @jobskilltree_joblv[]  - job level required to learn the skill.
 @jobskilltree_count    - number of entries in the arrays above.
 
+Wedding/family skills (WE_CALLPARTNER, WE_CALLBABY, WE_CHEERUP, ...) are
+excluded. They are inherited by every job from the Novice/Baby trees, but do
+not belong to any job's actual skill tree.
+
 Entries are ordered by skill id. If the job has no skill tree configured,
 @jobskilltree_count is set to 0.
 
 Example:
-.@n = getjobskilltree(JOB_KNIGHT);
+getjobskilltree(JOB_KNIGHT);
 for (.@i = 0; .@i < @jobskilltree_count; .@i++)
     mes "Skill "+@jobskilltree_skill[.@i]+" (max "+@jobskilltree_lv[.@i]+")";
 

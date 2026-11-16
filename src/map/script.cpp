@@ -15274,6 +15274,8 @@ BUILDIN_FUNC(getskilllist)
  * getjobskilltree(<job_id>);
  * Lists the full skill tree configured for a job class (JOB_* constant).
  * Inherited skills are merged at load time, so this is the effective tree.
+ * Wedding/family skills (WE_*) are excluded - they are inherited by every
+ * job from the Novice/Baby trees but do not belong to any job.
  * Output arrays (written to the invoking character):
  *   @jobskilltree_skill[]    - skill ids
  *   @jobskilltree_lv[]       - max level obtainable in this job's tree
@@ -15305,8 +15307,14 @@ BUILDIN_FUNC(getjobskilltree)
 	std::shared_ptr<s_skill_tree> tree = skill_tree_db.find(job_id);
 	if (tree != nullptr) {
 		for (const auto& it : tree->skills) {
-			if (it.second != nullptr)
-				entries.push_back(it.second);
+			if (it.second == nullptr)
+				continue;
+			// Exclude wedding/family skills (WE_*): they sit in the Novice/Baby
+			// trees and are inherited by every job, but they do not belong to
+			// any job's actual skill tree.
+			if (strncmp(skill_get_name(it.second->skill_id), "WE_", 3) == 0)
+				continue;
+			entries.push_back(it.second);
 		}
 	}
 
