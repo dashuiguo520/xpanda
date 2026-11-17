@@ -1125,6 +1125,13 @@ If no parameters are given, the character will be fully healed.
 
 ---------------------------------------
 
+@clearstatus
+
+Removes all status effects (buffs and debuffs) from the attached player.
+Same behavior as sc_end SC_ALL: statuses with the NOCLEARBUFF flag are not removed.
+
+---------------------------------------
+
 @alive
 @raisemap
 @raise

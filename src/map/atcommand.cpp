@@ -1465,6 +1465,19 @@ ACMD_FUNC(healap)
 }
 
 /*==========================================
+ * Removes all status effects from the character (same as sc_end SC_ALL).
+ *------------------------------------------*/
+ACMD_FUNC(clearstatus)
+{
+	nullpo_retr(-1, sd);
+
+	status_change_clear(sd, 3);
+	clif_displaymessage(fd, "All status effects have been cleared.");
+
+	return 0;
+}
+
+/*==========================================
  * @item command (usage: @item <itemdid1:itemid2:itemname:..> <quantity>) (modified by [Yor] for pet_egg)
  * @itembound command (usage: @itembound <name/id_of_item> <quantity> <bound_type>)
  *------------------------------------------*/
@@ -11552,6 +11565,7 @@ void atcommand_basecommands(void) {
 		ACMD_DEF(lkami),
 		ACMD_DEF(heal),
 		ACMD_DEF(healap),
+		ACMD_DEF(clearstatus),
 		ACMD_DEF(item),
 		ACMD_DEF(item2),
 		ACMD_DEF2("itembound",item),
