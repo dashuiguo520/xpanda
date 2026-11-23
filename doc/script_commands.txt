@@ -2602,6 +2602,35 @@ If an invalid type is given or the NPC does not exist, 0 is returned.
 
 ---------------------------------------
 
+*getnpctype({<npc_id>})
+*getnpctypestr({<npc_id>})
+
+Custom command. Returns the internal subtype of an NPC (the values defined by
+'enum npc_subtype'), or of the invoking NPC when no id is given. Use
+'getnpcid(0,"<unique name>")' to look an id up by name.
+
+getnpctype returns one of the constants below, or -1 when the given id does not
+belong to an NPC. getnpctypestr returns the same information as text, or an
+empty string when the id is not an NPC.
+
+    NPCTYPE_WARP       - "warp"
+    NPCTYPE_SHOP       - "shop"
+    NPCTYPE_SCRIPT     - "script"
+    NPCTYPE_CASHSHOP   - "cashshop"
+    NPCTYPE_ITEMSHOP   - "itemshop"
+    NPCTYPE_POINTSHOP  - "pointshop"
+    NPCTYPE_TOMB       - "tomb"
+    NPCTYPE_MARKETSHOP - "marketshop"
+    NPCTYPE_BARTER     - "barter"
+
+Example:
+
+    .@gid = getnpcid(0, "Kafra Employee");
+    if (.@gid > 0 && getnpctype(.@gid) == NPCTYPE_WARP)
+        mes "This NPC is a warp portal.";
+
+---------------------------------------
+
 *getchildid({<char_id>})
 *getmotherid({<char_id>})
 *getfatherid({<char_id>})

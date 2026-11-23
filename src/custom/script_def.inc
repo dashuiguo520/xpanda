@@ -9,3 +9,6 @@
  **/
 
 //BUILDIN_DEF(example,""),
+
+BUILDIN_DEF(getnpctype,"i?"),
+BUILDIN_DEF(getnpctypestr,"i?"),

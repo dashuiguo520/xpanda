@@ -10428,6 +10428,17 @@
 	export_constant(BL_NPC);
 	export_constant(BL_ELEM);
 
+	/* npc subtypes (for getnpctype) */
+	export_constant(NPCTYPE_WARP);
+	export_constant(NPCTYPE_SHOP);
+	export_constant(NPCTYPE_SCRIPT);
+	export_constant(NPCTYPE_CASHSHOP);
+	export_constant(NPCTYPE_ITEMSHOP);
+	export_constant(NPCTYPE_POINTSHOP);
+	export_constant(NPCTYPE_TOMB);
+	export_constant(NPCTYPE_MARKETSHOP);
+	export_constant(NPCTYPE_BARTER);
+
 	/* skill damage mapflag types */
 	export_constant(SKILLDMG_PC);
 	export_constant(SKILLDMG_MOB);
