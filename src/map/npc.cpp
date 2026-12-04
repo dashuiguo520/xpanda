@@ -38,7 +38,6 @@
 #include "instance.hpp"
 #include "intif.hpp"
 #include "log.hpp"
-#include "log.hpp"
 #include "map.hpp"
 // ===== rAthena 移植单位击杀事件依赖：开始 =====
 // 修改原因：OnUnitKillExpress 使用地图服务器临时变量传参。
